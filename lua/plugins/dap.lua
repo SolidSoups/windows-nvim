@@ -64,8 +64,9 @@ return {
                 options = {
                     env = lldb_env(),
                     -- nvim-dap's timer runs until the attach answers, and LLDB reads every editor DLL's
-                    -- symbol table first. That takes several seconds, past nvim-dap's 4 second default
-                    initialize_timeout_sec = 30,
+                    -- symbol table first. A DebugGame editor takes minutes, so a short timeout warns
+                    -- "didn't respond" while the attach is still working. The progress spinner shows it instead
+                    initialize_timeout_sec = 600,
                 },
             }
 
@@ -87,6 +88,46 @@ return {
                     return
                 end
                 return notify(msg, level, opts)
+            end
+
+            -- lldb-dap reports long work ("Waiting to attach to process", symbol loading) as progress events.
+            -- Show each as a fidget spinner, so a minutes-long attach doesn't look like nothing is happening
+            local progress = require("fidget.progress")
+            local handles = {}
+            dap.listeners.after.event_progressStart["unreal_progress"] = function(_, body)
+                handles[body.progressId] = progress.handle.create({
+                    title = body.title,
+                    message = body.message,
+                    percentage = body.percentage,
+                    lsp_client = { name = "lldb" },
+                })
+            end
+            dap.listeners.after.event_progressUpdate["unreal_progress"] = function(_, body)
+                local handle = handles[body.progressId]
+                if handle then
+                    handle:report({ message = body.message, percentage = body.percentage })
+                end
+            end
+            dap.listeners.after.event_progressEnd["unreal_progress"] = function(_, body)
+                local handle = handles[body.progressId]
+                if handle then
+                    handle:finish()
+                    handles[body.progressId] = nil
+                end
+            end
+            -- a session that ends mid-attach sends no progressEnd, so close what is left
+            local function finish_all()
+                for id, handle in pairs(handles) do
+                    handle:cancel()
+                    handles[id] = nil
+                end
+            end
+            dap.listeners.after.event_terminated["unreal_progress"] = finish_all
+            dap.listeners.after.disconnect["unreal_progress"] = finish_all
+            dap.listeners.after.attach["unreal_progress"] = function(_, err)
+                if not err then
+                    vim.notify("Debugger attached")
+                end
             end
 
             -- linked to diagnostic groups, so they follow the colorscheme

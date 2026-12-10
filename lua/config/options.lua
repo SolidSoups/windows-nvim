@@ -51,3 +51,5 @@ vim.opt.colorcolumn = "120"
 vim.opt.updatetime = 50
 
 vim.opt.foldlevel = 99
+
+vim.opt.diffopt:append("context:20") -- unchanged lines shown around each diff change before folding

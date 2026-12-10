@@ -723,12 +723,22 @@ local function attach_to(pid, config)
 		vim.notify("The debugger is already attached", vim.log.levels.WARN)
 		return
 	end
+	vim.notify(string.format("Attaching the debugger to the Unreal editor (PID %d, %s)", pid, config))
+	-- by default LLDB reads the symbols of all ~1150 editor DLLs before the attach answers: minutes and over
+	-- 15 GB for a DebugGame editor. preload-symbols off stops it loading each DLL's symbol table as the DLL
+	-- loads. On demand, it reads line tables first, and a DLL's full debug info only once a breakpoint,
+	-- stack frame or name lookup lands in it
+	local init_commands = {
+		"settings set target.preload-symbols false",
+		"settings set symbols.load-on-demand true",
+	}
+	vim.list_extend(init_commands, formatter_commands(engine))
 	require("dap").run({
 		name = "Unreal editor (" .. config .. ")",
 		type = "lldb",
 		request = "attach",
 		pid = pid,
-		initCommands = formatter_commands(engine),
+		initCommands = init_commands,
 	})
 end
 
@@ -1554,6 +1564,56 @@ public:
 	static const {CLASS}* Get() { return GetDefault<{CLASS}>(); }
 ]],
 	},
+	statetree_task = {
+		-- a USTRUCT, not a UCLASS, so it replaces the whole header and source instead of filling {BODY}
+		header_file = [[
+#pragma once
+
+#include "{INCLUDE}"
+#include "{NAME}.generated.h"
+
+
+USTRUCT()
+struct {CLASS}InstanceData
+{
+	GENERATED_BODY()
+};
+
+
+USTRUCT(meta=(DisplayName="{NAME}"))
+struct {CLASS} : public {PARENT}
+{
+	GENERATED_BODY()
+
+	using FInstanceDataType = {CLASS}InstanceData;
+	virtual const UStruct* GetInstanceDataType() const override { return FInstanceDataType::StaticStruct(); }
+
+	virtual EStateTreeRunStatus EnterState(FStateTreeExecutionContext& Context, const FStateTreeTransitionResult& Transition) const override;
+	virtual EStateTreeRunStatus Tick(FStateTreeExecutionContext& Context, const float DeltaTime) const override;
+	virtual void ExitState(FStateTreeExecutionContext& Context, const FStateTreeTransitionResult& Transition) const override;
+};
+]],
+		source_file = [[
+#include "{NAME}.h"
+#include "StateTreeExecutionContext.h"
+
+EStateTreeRunStatus {CLASS}::EnterState(FStateTreeExecutionContext& Context, const FStateTreeTransitionResult& Transition) const
+{
+	FInstanceDataType& InstanceData = Context.GetInstanceData(*this);
+	return EStateTreeRunStatus::Running;
+}
+
+EStateTreeRunStatus {CLASS}::Tick(FStateTreeExecutionContext& Context, const float DeltaTime) const
+{
+	FInstanceDataType& InstanceData = Context.GetInstanceData(*this);
+	return EStateTreeRunStatus::Running;
+}
+
+void {CLASS}::ExitState(FStateTreeExecutionContext& Context, const FStateTreeTransitionResult& Transition) const
+{
+}
+]],
+	},
 }
 
 -- parents without a kind get an empty class body. UUserWidget needs "UMG" in the module's .Build.cs to link,
@@ -1570,6 +1630,7 @@ local class_parents = {
 	{ name = "UUserWidget", include = "Blueprint/UserWidget.h", kind = "widget" },
 	{ name = "UWorldSubsystem", include = "Subsystems/WorldSubsystem.h", kind = "subsystem" },
 	{ name = "UDeveloperSettings", include = "Engine/DeveloperSettings.h", kind = "settings" },
+	{ name = "FStateTreeTaskCommonBase", include = "StateTreeTaskBase.h", kind = "statetree_task" },
 }
 
 -- Unreal Header Tool rejects a header whose .generated.h isn't the last include
@@ -1615,9 +1676,9 @@ local function write_class(dir, module, parent, name)
 	}
 	-- gsub doesn't rescan what it inserts, so a body's own {CLASS} placeholders are filled before it goes in
 	vars.BODY = fill(kind.header or "", vars)
-	local header = fill(class_header, vars)
+	local header = fill(kind.header_file or class_header, vars)
 	vars.BODY = fill(kind.source or "", vars)
-	local source = fill(class_source, vars)
+	local source = fill(kind.source_file or class_source, vars)
 
 	for path, content in pairs({ [header_path] = header, [source_path] = source }) do
 		local file = io.open(path, "w")
@@ -1634,7 +1695,7 @@ local function write_class(dir, module, parent, name)
 	refresh_generated_headers({ manual = true })
 end
 
-local parent_keys = "1234567890-"
+local parent_keys = "1234567890-="
 
 -- same look as the build menu: a numbered float, picked with the number, or j/k and <CR>
 local function pick_parent(on_pick)

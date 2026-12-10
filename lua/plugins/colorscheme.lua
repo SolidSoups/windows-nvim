@@ -1,5 +1,14 @@
 return {
 	{
+		"catppuccin/nvim",
+		name = "catppuccin",
+		lazy = false,
+		priority = 1000,
+		opts = {
+			transparent_background = true,
+		},
+	},
+	{
 		"vague-theme/vague.nvim",
 		lazy = false,
 		priority = 1000,
@@ -7,8 +16,8 @@ return {
 	{
 		"sainnhe/sonokai",
 		priority = 1000,
-		config = function()
-			vim.g.sonokair_enable_italic = true
+		init = function()
+			vim.g.sonokai_enable_italic = 1
 		end,
 	},
 	{

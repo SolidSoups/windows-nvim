@@ -24,12 +24,14 @@ vim.keymap.set("n", "<leader>sh", ":split<CR><C-w>j", { silent = true, desc = "S
 -- add lsp keymaps on lsp attach
 vim.api.nvim_create_autocmd("LspAttach", {
 	callback = function(event)
-		local opts = { buffer = event.buf }
-		vim.keymap.set("n", "gd", vim.lsp.buf.definition, opts)
-		vim.keymap.set("n", "gr", vim.lsp.buf.references, opts)
-		vim.keymap.set("n", "K", vim.lsp.buf.hover, opts)
-		vim.keymap.set("n", "<leader>ca", vim.lsp.buf.code_action, opts)
-		vim.keymap.set("n", "<leader>rn", vim.lsp.buf.rename, opts)
+		local function opts(desc)
+			return { buffer = event.buf, desc = desc }
+		end
+		vim.keymap.set("n", "gd", vim.lsp.buf.definition, opts("Go to definition"))
+		vim.keymap.set("n", "gr", vim.lsp.buf.references, opts("References"))
+		vim.keymap.set("n", "K", vim.lsp.buf.hover, opts("Hover"))
+		vim.keymap.set("n", "<leader>ca", vim.lsp.buf.code_action, opts("Code action"))
+		vim.keymap.set("n", "<leader>rn", vim.lsp.buf.rename, opts("Rename symbol"))
 		vim.keymap.set("n", "<leader>lr", ":LspRestart<CR>", { silent = true, desc = "Restart LSP" })
 	end,
 })

@@ -41,7 +41,8 @@ return {
                 section_separators = { left = '', right = '' },
                 disabled_filetypes = {
                     statusline = {},
-                    winbar = { 'unrealbuild' },
+                    -- dap-view draws its tabs in the winbar; lualine's would hide them
+                    winbar = { 'unrealbuild', 'dap-view', 'dap-view-term', 'dap-repl' },
                 },
                 ignore_focus = {},
                 always_divide_middle = true,

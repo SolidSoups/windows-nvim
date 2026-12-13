@@ -2009,4 +2009,5 @@ end
 return {
 	status = status,
 	status_color = status_color,
+	raise_terminal = raise_terminal,
 }

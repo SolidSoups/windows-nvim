@@ -1,3 +1,24 @@
+-- nvim-dap-view's Breakpoints panel draws a breakpoint's condition, hit count or log message with
+-- virt_lines_overflow = "wrap", which only Neovim development builds accept (0.12.5 has "trunc" and "scroll").
+-- The panel then errors whenever a breakpoint has one. Where this Neovim rejects "wrap", swap in "trunc": long
+-- lines get cut off instead of wrapped. Where "wrap" works, nothing is replaced. Runs at startup, before
+-- dap-view loads, and dap-view looks the function up on vim.api on every call
+do
+    local probe = vim.api.nvim_create_buf(false, true)
+    local has_wrap = pcall(vim.api.nvim_buf_set_extmark, probe, vim.api.nvim_create_namespace("wrap_probe"), 0, 0,
+        { virt_lines = { { { "" } } }, virt_lines_overflow = "wrap" })
+    vim.api.nvim_buf_delete(probe, { force = true })
+    if not has_wrap then
+        local set_extmark = vim.api.nvim_buf_set_extmark
+        vim.api.nvim_buf_set_extmark = function(buffer, ns_id, line, col, opts)
+            if opts and opts.virt_lines_overflow == "wrap" then
+                opts = vim.tbl_extend("force", opts, { virt_lines_overflow = "trunc" })
+            end
+            return set_extmark(buffer, ns_id, line, col, opts)
+        end
+    end
+end
+
 local python_dir = vim.fn.expand("~/.pyenv/pyenv-win/versions/3.13.13")
 
 -- nvim-dap hands options.env to the process as its whole environment, so start from Neovim's own.
@@ -100,6 +121,12 @@ return {
                     vim.keymap.set("n", "<Esc>", "<Cmd>close<CR>", { buffer = args.buf, nowait = true })
                 end,
             })
+            -- bring the terminal Neovim runs in to the front on every stop (breakpoint, step, pause), since the
+            -- editor usually has focus when a breakpoint hits. Logpoints and failed conditions never stop, so
+            -- they don't steal focus. pcall: raising is a convenience, never worth an error mid-stop
+            dap.listeners.after.event_stopped["unreal_focus"] = function()
+                pcall(require("config.unreal").raise_terminal)
+            end
             -- the patched fork in ~/src/dap-dbgeng; ~/notes/unreal-neovim/debugger-dbgeng.md says why.
             -- Rebuilding it fails to link while a session is open
             dap.adapters.dbgeng = {

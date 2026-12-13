@@ -131,7 +131,8 @@ return {
             -- Rebuilding it fails to link while a session is open
             dap.adapters.dbgeng = {
                 type = "executable",
-                command = "C:/Users/elima/src/dap-dbgeng/build/windows-x64-release/src/dap-dbgeng.exe",
+                -- ~ so the same config works under any Windows user name (setup: dap-dbgeng's docs/unreal/setup.md)
+                command = vim.fn.expand("~/src/dap-dbgeng/build/windows-x64-release/src/dap-dbgeng.exe"),
                 name = "dbgeng",
                 options = {
                     initialize_timeout_sec = 15,

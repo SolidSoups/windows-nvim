@@ -30,6 +30,37 @@ local function conditional_breakpoint()
     require("dap").set_breakpoint(vim.fn.input("Condition: "))
 end
 
+-- set_breakpoint takes (condition, hit_condition, log_message); nil skips a slot
+local function hit_count_breakpoint()
+    require("dap").set_breakpoint(nil, vim.fn.input("Hit count (N, >= N, % N): "))
+end
+
+local function logpoint()
+    require("dap").set_breakpoint(nil, nil, vim.fn.input("Log message ({expr} prints a value): "))
+end
+
+-- dap.pause() with no thread opens a picker of every editor thread (~90). The adapter breaks in all threads
+-- whichever id it gets, so pass any known one
+local function pause()
+    local session = require("dap").session()
+    if session then
+        require("dap").pause(next(session.threads))
+    end
+end
+
+-- nvim-dap's hover float has no border (it follows 'winborder'), a see-through background, and no q
+local function hover()
+    -- the float takes focus, so a second <leader>dh lands inside it: close it instead
+    if vim.bo.filetype == "dap-float" then
+        vim.cmd.close()
+        return
+    end
+    -- winopts are window options applied after opening; Pmenu keeps a solid background in most themes
+    local view = require("dap.ui.widgets").hover(nil, { winhighlight = "Normal:Pmenu,FloatBorder:Pmenu" })
+    -- border is window config, not a window option, so set it on the open window
+    vim.api.nvim_win_set_config(view.win, { border = "rounded" })
+end
+
 return {
     {
         "mfussenegger/nvim-dap",
@@ -51,12 +82,38 @@ return {
             { "<leader>dn", function() require("dap").step_over() end, desc = "Debug: step over" },
             { "<leader>di", function() require("dap").step_into() end, desc = "Debug: step into" },
             { "<leader>do", function() require("dap").step_out() end, desc = "Debug: step out" },
-            { "<leader>dh", function() require("dap.ui.widgets").hover() end, desc = "Debug: value under cursor" },
+            { "<leader>dH", hit_count_breakpoint, desc = "Debug: hit-count breakpoint" },
+            { "<leader>dl", logpoint, desc = "Debug: logpoint" },
+            { "<F6>", pause, desc = "Debug: pause" },
+            { "<leader>dp", pause, desc = "Debug: pause" },
+            { "<leader>dh", hover, desc = "Debug: value under cursor" },
             { "<leader>dw", "<Cmd>DapViewWatch<CR>", desc = "Debug: watch expression under cursor" },
             { "<leader>dv", "<Cmd>DapViewToggle<CR>", desc = "Debug: toggle panels" },
         },
         config = function()
             local dap = require("dap")
+            vim.api.nvim_create_autocmd("FileType", {
+                pattern = "dap-float",
+                callback = function(args)
+                    -- nowait: don't pause for longer mappings that start with q
+                    vim.keymap.set("n", "q", "<Cmd>close<CR>", { buffer = args.buf, nowait = true })
+                    vim.keymap.set("n", "<Esc>", "<Cmd>close<CR>", { buffer = args.buf, nowait = true })
+                end,
+            })
+            -- the patched fork in ~/src/dap-dbgeng; ~/notes/unreal-neovim/debugger-dbgeng.md says why.
+            -- Rebuilding it fails to link while a session is open
+            dap.adapters.dbgeng = {
+                type = "executable",
+                command = "C:/Users/elima/src/dap-dbgeng/build/windows-x64-release/src/dap-dbgeng.exe",
+                name = "dbgeng",
+                options = {
+                    initialize_timeout_sec = 15,
+                    -- nvim-dap kills the adapter when disconnect isn't answered in time (default 3 s). Detaching
+                    -- from a running editor breaks in first and can take longer; killed in between, the adapter
+                    -- leaves every editor thread suspended and the editor frozen
+                    disconnect_timeout_sec = 15,
+                },
+            }
             dap.adapters.lldb = {
                 type = "executable",
                 command = "C:/Program Files/LLVM/bin/lldb-dap.exe",
@@ -82,11 +139,36 @@ return {
             local notify = vim.notify
             vim.notify = function(msg, level, opts)
                 if exit_expected and type(msg) == "string"
-                    and msg:find("lldb-dap.exe` of adapter `lldb` exited with 1", 1, true) then
+                    and (msg:find("lldb-dap.exe` of adapter `lldb` exited with 1", 1, true)
+                        or msg:find("of adapter `dbgeng` exited with 1", 1, true)) then
                     exit_expected = false
                     return
                 end
                 return notify(msg, level, opts)
+            end
+
+            -- dap-dbgeng answers context "hover" safely (data model only, never a debugger command) but still
+            -- reports supportsEvaluateForHovers = false. nvim-dap's hover widget and dap-view's hover then fall
+            -- back to context "repl", which runs the word under the cursor as a debugger command: hovering
+            -- "bc" would clear every breakpoint. Correct the flag as soon as the session knows its capabilities
+            dap.listeners.after.initialize["unreal_hover"] = function(session)
+                if session.config.type == "dbgeng" then
+                    session.capabilities.supportsEvaluateForHovers = true
+                end
+            end
+
+            -- the attach itself breaks the editor in once (int3 in ntdll!DbgBreakPoint). Continue past it, once per
+            -- session. A crash has another code, and a source breakpoint has reason "breakpoint", so both still stop.
+            -- The request goes to the session directly: nvim-dap handles a stop asynchronously, so at this point it
+            -- doesn't consider the session stopped yet and dap.continue() would open its "not stopped" menu. nvim-dap
+            -- drops its own stop handling when the continued event arrives first
+            dap.listeners.after.event_stopped["unreal_attach_break"] = function(session, body)
+                if session.config.type == "dbgeng" and not session.unreal_attach_seen then
+                    session.unreal_attach_seen = true
+                    if body.reason == "exception" and body.description == "Paused on exception 0x80000003." then
+                        session:request("continue", { threadId = body.threadId }, function() end)
+                    end
+                end
             end
 
             -- linked to diagnostic groups, so they follow the colorscheme

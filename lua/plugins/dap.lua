@@ -127,7 +127,7 @@ return {
             dap.listeners.after.event_stopped["unreal_focus"] = function()
                 pcall(require("config.unreal").raise_terminal)
             end
-            -- the patched fork in ~/src/dap-dbgeng; ~/notes/unreal-neovim/debugger-dbgeng.md says why.
+            -- the patched fork in ~/src/dap-dbgeng; notes/unreal-neovim/debugger-dbgeng.md in this config says why.
             -- Rebuilding it fails to link while a session is open
             dap.adapters.dbgeng = {
                 type = "executable",

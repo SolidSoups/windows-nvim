@@ -433,7 +433,41 @@ them as a late hit: continue it handled (the original byte is back, the thread r
 step 1 (stop on pause/update instead of resuming) was clearly worse: stray stops in 3 of 4 scenarios, dead after
 detach in 4 of 4.
 
-Not yet run: a test editor with a logpoint on a hot line (planned before pushing).
+**Editor test, run 1 (2026-12-14 23:20, test editor pid 6888, harness scratchpad `edlp/edtest.py`, logs in
+`edlp/logs/<run>/`: `summary.log`, one `<scenario>.dap.jsonl` with every DAP message, adapter stderr).**
+`log_hot` (104 lines/15 s), `log_then_break` (bp added while logging, rip = bp address at both stops, step over ×3,
+in, out, continue, remove, logging resumes) and `step_out_near_log` (bp in `TickTime`, Step Out ×2) passed.
+**`edit_while_running` hung the adapter and froze the editor.** Trigger: a second logpoint `LP2 v1 {DeltaTime}` on
+`SlateApplication.cpp:1648`; `DeltaTime` doesn't resolve there (optimized engine module), each failed lookup takes
+~0.7 s and prints dbgeng's "unqualified symbol" banner as output (455 banners), so the editor sat in silent stops
+most of the time (1 frame / ~4 s). The next `setBreakpoints` while running called `SetInterrupt` during a silent
+stop: nothing was running to interrupt, the request was lost, the wait loop resumed, and
+`apply_breakpoint_update_while_running` waited in `join_wait_loop` forever (adapter spinning at 100 % of a core, no
+answer to setBreakpoints or disconnect). Fix (same day): `request_interrupt()` — during a silent stop (set in the
+Breakpoint callback, cleared by the wait loop under `silent_stop_gate_`) a pause or update claims the stop instead of
+calling `SetInterrupt`, and the wait loop hands it over (`report_break_stop`) instead of resuming. Harness lesson:
+"alive" isn't health; the first run kept testing the frozen editor (5 scenarios failed at attach because the stuck
+adapter still held it). The harness now stops when the window doesn't respond or CPU is flat, or an adapter won't
+exit after disconnect. Rescue wasn't attempted (logpoints armed on every-frame lines → root cause 16); test editor
+and stuck adapter ended, a new editor started (pid 10784).
+
+**Run 2 (23:34, fixed adapter, editor 10784): 8/9 pass, no hang, editor healthy after every scenario.**
+
+| Scenario | Result |
+|---|---|
+| `slow_eval_edits` (the hang's trigger: slow failing logpoint, 6 edits, 3 pauses, clear) | pass; pauses "Execution paused." at line 1648 (claimed silent stops); edits 3–4 s each |
+| `edit_while_running` (8 edits, add/remove a 2nd logpoint, logpoint → breakpoint → logpoint) | pass; latest message logged (`v8`); converted bp stopped at 1631; edits ~4 s while the bad `{DeltaTime}` logpoint existed |
+| `pause_while_logging` (5 × pause/continue) | pass; 10 lines/1.5 s after each continue |
+| `condition_and_log` (logpoint + `TickType == 99` on 1640) | **fail, not from this change**: stopped on the first hit = the condition errored (VS rule: error breaks). Likely `dx` comparing the enum with a number. Old in-callback path, untested further |
+| `multithread_log` (`SleepNoStats`, many threads, pause ×2, remove while running) | pass; only 4 lines/8 s (line hit rarely); `{$TID}` isn't supported (`<error: $TID>`) |
+| `detach_while_logging`, `log_hot` (92 lines/15 s), `log_then_break`, `step_out_near_log` | pass; rip = breakpoint address at every breakpoint stop |
+
+The ~4 s edits: each update waits behind the failing logpoint's 0.7 s evaluations; with only good logpoints edits
+take 0.01–0.03 s (run 1 edit 1, `target_mt` runs). Not covered: a game-module line in PIE (needs someone playing),
+data breakpoints, natvis-heavy logpoint values.
+
+Separate finding: a logpoint expression that fails costs ~0.7 s per hit and floods the console with the banner. Worth
+fixing (cache the failure per logpoint, or suppress engine output during logpoint evaluation).
 
 User's calls to support: `IsValid()`, `Num()`, `IsZero()`, `GetNumCrawlers()`. Only the last is likely callable
 (game module, DebugGame unoptimized); the other three are `FORCEINLINE` and need step 5.

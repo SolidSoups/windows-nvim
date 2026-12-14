@@ -178,6 +178,87 @@ breakpoint in it, or a name looked up in it. LLDB opened all 1,000+ PDBs on atta
      "Paused on exception 0x80000003" or after detach (killing the target). Measured, then removed.
    - The stop-reporting body of `on_break_hit` moved into `report_break_stop()` (no behavior change).
    - Conditions and hit counts still evaluate in the callback (root cause 26 work).
+   - Same day, `8a213cf`: `request_interrupt()` lets a pause/update claim a silent stop (see the editor test below).
+12. **Conditions and hit counts out of the callback too; `??` fallback** (2026-12-15, root cause 26 work):
+   - The Breakpoint callback (`try_auto_continue_conditional_breakpoint_hit`) only records any hit with a condition, hit
+     condition or log message (`pending_hit_id_`, silent-stop window) and lets the engine break. No evaluation and no
+     `g` inside the callback any more.
+   - `try_handle_pending_hit_and_resume` (wait loop): condition → hit count (counts only passed hits) → log or stop
+     (Visual Studio's order). A stop becomes an ordinary "Paused on breakpoint N." (`set_pending_stopped_event` +
+     `report_break_stop`); a skip resumes with `continue_()` unless a pause/update claimed the stop.
+   - `try_evaluate_conditional_breakpoint`: `dx (cond)` first; if no true/false, `?? (cond)` (C++ evaluator), which
+     compares an enum with a number where `dx` doesn't (`TickType == 99` broke every hit, editor run 2).
+   - `auto_continue_after_hit` removed (no callers).
+
+### Root cause 26 work (2026-12-14/15): a skipped hit drops a step in progress
+
+**Found, deterministic.** `fn.exe` (scratchpad `fn/stepcond.py`): stop on `Work(t);` (line 32), step over it, with a
+breakpoint inside `Work` (line 21) that the adapter skips. Expected "Step completed" at 33.
+
+| Inner breakpoint | Old adapter (`g` in the callback) | Note |
+|---|---|---|
+| none | Step completed @33 | correct |
+| condition false / logpoint / hit count not reached | **Paused on breakpoint @32 (next loop)**, 6/6 | the step is dropped, the program runs freely |
+| condition true | Paused on breakpoint @21 | correct |
+
+Microsoft's `gc` docs: `g` always resumes freely, even when stepping; `gc` resumes "in the same fashion" the
+breakpoint was reached. Matches the user's crash pattern (conditional breakpoint stop, then Step Out).
+
+**WinDbg's own `cdb` (WinDbg 1.2612, launched and attached):** breakpoint command `gc` → step ends at 33 (correct);
+`bp /w "cond"` → 33 (correct); command `g` → 32 (dropped); plain → 21 (stops).
+
+**Tried inside the adapter, none fixed it:**
+
+| Resume method for a skipped hit | Step over result |
+|---|---|
+| `g` from the wait loop (after a full break) | dropped (@32) |
+| `gc` from the wait loop | continues but ends **inside the callee** (@22): `gc` repeats a line step from where the hit was |
+| callback returns `DEBUG_STATUS_GO`, no command | dropped (@32); also all 3 logpoint edits on `target_mt` timed out (20 s), against 0.01 s with the wait-loop design. Rejected |
+| `gc` executed inside the callback, return `NO_CHANGE` | inconsistent: dropped, or ended at @21 |
+| engine breakpoint command `gc` (`bu loc "gc"`), callback returns `NO_CHANGE` to skip / `BREAK` to stop | stops at @21 reported as "Step completed" (`.lastevent`: "Hit breakpoint 1"). The command runs (`.echo` in it printed) but the engine still broke. Rejected: it makes a false condition *stop* during a step |
+
+Same results on the System32 engine and WinDbg 1.2612's engine through the adapter, so the difference from `cdb` is
+in the adapter, not the engine version. Not yet explained: why the breakpoint's own `gc` command keeps the step under
+`cdb` but not under the adapter (candidates: our event callbacks' return values or `ChangeEngineState`
+handling interfering with the engine's step state). Next idea, untested: track the user's step in the adapter and,
+on a skipped hit inside a deeper frame, finish it ourselves (run to the step frame's return address, then re-issue
+the original step), or use `bp /w` for pure conditions.
+
+Kept for now (patch 12): everything decided in the wait loop and resumed with `g`, so the step gap is unchanged from
+before, but there's no command inside the callback and edits/pauses stay robust.
+
+`target_mt` with patch 12: conditions 6 runs, logpoints 4 runs: no `CORRUPT` (no thread resumed one byte past a
+breakpoint); logpoint edits 0.01 s; dead after detach in 5 of 10 (the multi-thread late-hit family, also seen in
+every earlier version: 3/12 old, 2/8 patch 11).
+
+**Disconnect hang (found 2026-12-15, fixed same build):** disconnect, and the adapter's destructor, still called
+`session.interrupt()` directly. A disconnect during a slow hit decision (a logpoint whose `{expr}` fails takes ~4 s
+per hit) was lost; the adapter sat at 0 % CPU with no reply. Both now call `request_interrupt()` (claims the stop).
+The wait loop also holds `silent_stop_gate_` through `continue_()`, so an interrupt that misses the claim lands on a
+target already set to run. After the fix the same disconnect answered in 4.3 s.
+
+**Editor test, patch 12 (2026-12-15, editor pid 2052, `edtest.py`, ~20 min, 3 runs):**
+
+| Scenario | Result |
+|---|---|
+| cond_true_rip: true condition, 10 stops, rip at breakpoint, Step Out every 3rd | PASS |
+| cond_false_run: `TickType == 99` for 15 s, then made true while running | PASS: no stops, then stopped at once (fallback works) |
+| hit_count: 25, then `% 10` × 6 | PASS |
+| step_over_skipped: step over `TickTime()` with a false condition inside | known gap seen: ended "breakpoint" at 1655 (next frame), not step at 1658 |
+| condition_and_log: false condition at 1631 + logpoint at 1648 | stops correct; logpoint `{TickType}` fails at 1648 (optimized out) so 2 lines/10 s; disconnect hang above, fixed |
+| log_then_break, step_out_near_log, edit_while_running, slow_eval_edits, pause_while_logging, multithread_log, detach_while_logging, log_hot | PASS (all twice or more) |
+| mt_condition: false condition on SleepNoStats (many threads), pause ×2, clear while running | **FAIL 3/3**: stray "Paused on exception 0x80000003" after clearing (two `Break instruction exception` events from engine break-in threads right after the update's `setBreakpoints`). Third run: **editor died after detach** (exit 0x3, no crash in its log). multithread_log (same line, logpoint) passed 3/3 |
+
+Lessons from the run:
+- First run used conditions at 1640: that stop is inside inlined `GetDeltaTime`, where `TickType` is optimized out
+  ("Unable to read memory at <Unavailable>"). A condition that can't be evaluated stops by design, so 1640 made a
+  "true condition" pass by accident. Conditions moved to 1631.
+- In this engine build, `TickType` reads at 1631 but not at 1648.
+
+**Open, for the planner:** stray engine break-ins after a breakpoint update with many threads hitting a conditional
+breakpoint, which can kill the editor after detach. Candidate fix: count interrupts the adapter sent; an
+`0x80000003` in `ntdll!DbgBreakPoint` on a break-in thread with no interrupt outstanding is continued silently
+(`gh`), and detach waits until outstanding break-ins have drained.
 
 ## Neovim integration (2026-12-13)
 
@@ -471,6 +552,21 @@ fixing (cache the failure per logpoint, or suppress engine output during logpoin
 
 User's calls to support: `IsValid()`, `Num()`, `IsZero()`, `GetNumCrawlers()`. Only the last is likely callable
 (game module, DebugGame unoptimized); the other three are `FORCEINLINE` and need step 5.
+
+## Function calls: process log
+
+Kept by the planner session (neovim-planner); the programmer session (neovim-programmer) writes code and tests.
+Per step: dates, research sources, approved plan, test time given, results, and each decision with who made it.
+Process (set by the user 2026-12-14): research → plan approved by the planner → implement (unit tests pass) →
+20–30 min of user-like testing with full DAP logs → results recorded, no test editor or adapter left running.
+Important decisions (user-visible behavior, risk to the editor or the user's work, scope, hard to undo) go to the
+user; the rest the planner decides and logs here.
+
+| Date | Step | Entry |
+|---|---|---|
+| 2026-12-14 | 1 | Done before this log: logpoints evaluated outside the Breakpoint callback (patch 11), plus the silent-stop pause/edit fix. Results above ("Step 1 built and measured", editor runs 1–2) |
+| 2026-12-14 | 26 | In progress when the planner started: conditions/hit counts/logpoints out of the callback, skipped hits resume with `gc` (`g` dropped a step in progress, 6/6 on a test program), `??` fallback for conditions. Planner told the programmer to finish it, run a 30-min editor test, clean up, push, and report before step 2 |
+| 2026-12-15 | — | Phone notifications for user decisions: `PushNotification` (Remote Control is on for the planner). Two tests were held back as "terminal is active", even with the screen locked; phone delivery is unproven. Fallback: ask in the planner session and wait; the user can answer from the Claude phone app over Remote Control |
 
 ## Open issues
 

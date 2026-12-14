@@ -168,6 +168,16 @@ breakpoint in it, or a name looked up in it. LLDB opened all 1,000+ PDBs on atta
    - `dap_server.cpp` `frame_message` and `dap_trace_recorder.cpp`: `dump` with `error_handler_t::replace`, so any
      other engine string that isn't UTF-8 (symbol names, command output) becomes U+FFFD instead of ending the adapter.
    - Test `FrameMessage.ReplacesInvalidUtf8InsteadOfThrowing` in `tests/dap/dap_server_tests.cpp`.
+11. **Logpoints out of the Breakpoint callback** (2026-12-14, step 1 of the function-call design below):
+   - `try_auto_continue_conditional_breakpoint_hit` no longer formats the message or sends `g` for a logpoint: it
+     stores `pending_logpoint_id_`, sets `skip_next_break_hit_event_`, and the callback returns BREAK as usual.
+   - `wait_for_session_event_loop` (`dap_server_session_events.cpp`) calls `try_log_pending_logpoint_and_resume` after
+     each `WaitForEvent`: it clears the skip flag, formats and sends the line, `reset_suspended_state`, `continue_`.
+   - It **always** resumes, even when a pause or a breakpoint update arrived during the hit. A first version took the
+     logpoint's break as theirs; their interrupt's own break-in thread then raised `0x80000003` later, as a stray
+     "Paused on exception 0x80000003" or after detach (killing the target). Measured, then removed.
+   - The stop-reporting body of `on_break_hit` moved into `report_break_stop()` (no behavior change).
+   - Conditions and hit counts still evaluate in the callback (root cause 26 work).
 
 ## Neovim integration (2026-12-13)
 
@@ -399,6 +409,31 @@ the client never sees the stop.
    GetName()`) waits: it needs hidden-pointer return space, and its destructor would never run, so every hit leaks.
 5. **Later, separate:** an Unreal rewrite table for inlined helpers that reads fields instead of calling (`Num()` →
    `ArrayNum`, `IsZero()` → X/Y/Z == 0, `IsValid(p)` → null + flags check).
+
+**Step 1 built and measured (2026-12-14, patch 11).** Unit/integration tests: 111 pass. Harness: scratchpad
+`lp/logtest.py` on `target_mt.exe` (four threads through one line every ~1 ms; it exits with `CORRUPT` if a thread
+resumes one byte past the breakpoint). Logpoint `LP amount={r.Amount} dirx={r.Dir.x}` on the `Single(...)` line.
+Scenarios: `log` (5 s), `log_pause` (pause, continue), `log_update` (replace the logpoint three times while it
+fires), `log_and_bp` (a plain breakpoint on another line, stop, remove it, continue); each ends by clearing all
+breakpoints while running and detaching. Old = `b164669` built in a scratch worktree.
+
+| | Old adapter (12 runs) | New, final version (8 runs) |
+|---|---|---|
+| Lines per 5 s | 1003–1098 | 949–1083 |
+| `CORRUPT` (skipped byte) | 0 | 0 |
+| Pause, continue, updates | pause reported as "Paused on exception 0x80000003"; one update **hung 20 s and failed** | pause reported as "Execution paused."; updates 0.01–0.02 s |
+| Stray stops | 0 | 1 (`log_and_bp`: "Paused on exception 0x80000003" right after removing the plain breakpoint and continuing) |
+| Target dead after detach | 3 (`0x80000003` ×1, `0x80000004` ×2) | 2 (`0x80000003`) |
+
+Reading: no regression; both versions show the known multi-thread family (a thread that executed a breakpoint's int3
+before the breakpoint was removed gets its event delivered afterwards, as an unknown `0x80000003`; after detach it
+kills the target). Logpoints make it likelier only because they hit often. Fix candidate for the root-cause-26 work:
+remember the addresses of breakpoints removed in the last moments, and treat a first-chance `0x80000003` at one of
+them as a late hit: continue it handled (the original byte is back, the thread re-runs it). The first version of
+step 1 (stop on pause/update instead of resuming) was clearly worse: stray stops in 3 of 4 scenarios, dead after
+detach in 4 of 4.
+
+Not yet run: a test editor with a logpoint on a hot line (planned before pushing).
 
 User's calls to support: `IsValid()`, `Num()`, `IsZero()`, `GetNumCrawlers()`. Only the last is likely callable
 (game module, DebugGame unoptimized); the other three are `FORCEINLINE` and need step 5.

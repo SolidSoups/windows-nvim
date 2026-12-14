@@ -345,6 +345,64 @@ identical, including `Twice(4)` returning the address. WinDbg's own `cdb.exe` fr
 never mention calling target code. So no dbgeng build calls functions; only func-eval written in the adapter will.
 The adapter attaches and evaluates fine on the new engine, so it's a drop-in if we ever want it.
 
+### How Visual Studio and LLDB call functions (research, 2026-12-14)
+
+Visual Studio's native call setup is closed source; its docs cover behavior only. LLDB's is open source.
+
+| Topic | Visual Studio (docs) | LLDB (source) |
+|---|---|---|
+| Timeout | Watch window: aborts after 10 s, program then "in an unknown state" (C++ blog, VS2015). Immediate window: none | not in `ThreadPlanCallFunction.cpp` (expression layer) |
+| Threads | only the evaluating thread runs. VS2015+: Wait Chain Traversal spots a call blocked on another thread, then lets all threads run ("thread slipping") until it returns; breakpoints/exceptions on slipping threads are ignored | `stop_other_threads` option |
+| Breakpoints/exceptions inside the call | doesn't break while evaluating a condition or a watch (VS2008 page) | `ignore_breakpoints`; exception → plan fails, registers restored (`unwind_on_error`) |
+| Return address | not documented | the target's **entry point** (`GetEntryPointAddress`), run-to-address there |
+| Stack (`ABIWindows_x86_64::PrepareTrivialCall`) | not documented | `rsp &= ~0xF`, push return address, args in rcx/rdx/r8/r9 (integers only, ≤4). **No 32-byte home space reserved**: the callee may write its home space over the stopped frame. Red zone 0 |
+| Result | — | rax (ints, pointers, small aggregates), xmm0 (float/double), rax = address for big structs |
+| Registers | — | `CheckpointThreadState` before, `RestoreRegisterStateFromCheckpoint` after (success or failure) |
+| Never called | constructors, destructors, `new`/`delete`, conversion operators to class types, inlined functions with no out-of-line copy | — |
+| Safe built-ins (no target code) | `strlen`, `wcslen`, `strcmp`, `wcscmp`, `_stricmp`, `strstr`, `wcsstr`, `memchr`, `GetLastError`, `TlsGetValue`, … ("debugger intrinsic functions"; also work on dumps) | — |
+
+Sources: devblogs.microsoft.com/cppblog/c-debugging-improvements-in-visual-studio-14, learn.microsoft.com
+visualstudio/debugger/expressions-in-the-debugger, the VS2008 page ms171381 "Breaking During Function Evaluation",
+llvm-project `lldb/source/Plugins/ABI/X86/ABIWindows_x86_64.cpp` and `lldb/source/Target/ThreadPlanCallFunction.cpp`.
+
+### Design for function calls in logpoints (proposed 2026-12-14, not built)
+
+User decision: logpoints first; conditions wait until root cause 26 is fixed.
+
+**Catch found while reading the code:** logpoints are evaluated in the same place as conditions:
+`try_auto_continue_conditional_breakpoint_hit` (`dap_server.cpp:988`) formats the message and calls
+`auto_continue_after_hit` (`session.continue_()`) from inside dbgeng's Breakpoint callback. A call has to run the
+target, which can't happen inside that callback. So logpoints with calls need the change root cause 26 needs anyway:
+the callback returns "break", the wait loop gets a silent stop, the adapter evaluates (and calls), then resumes, and
+the client never sees the stop.
+
+1. **Move logpoint evaluation out of the callback** (all logpoints, not just ones with calls; conditions stay where
+   they are). Measure on `fn.exe`, `target_mt.exe` and the test editor: the rip after resume, the stale-trap check
+   from `skiptest_mt.py`, and logpoint throughput (now 31 lines in 5 s).
+2. **Call engine** on the hit thread, after the Windows x64 calling convention:
+   - save the full context (`IDebugAdvanced::GetThreadContext`);
+   - `rsp = (rsp - 256) & ~0xF`, reserve 32 bytes of home space (LLDB doesn't, see above), push the return address so
+     rsp is 8 mod 16 at entry; `this` and args in rcx, rdx, r8, r9; rip = the function;
+   - return address = the main module's entry point (as LLDB does), with a thread-specific one-shot breakpoint there;
+   - freeze every other thread, go, wait for that breakpoint;
+   - read rax (bool, ints, pointers) or xmm0 (float, double); restore the context, thaw, remove the breakpoint.
+   - Exception or breakpoint inside the call: abort, restore, print `<call failed: …>` in the line (VS doesn't break
+     in conditions/watches either).
+   - Timeout 500 ms (logpoints fire often; VS uses 10 s for watches). On timeout, ask Wait Chain Traversal
+     (`GetThreadWaitChain`) whether it's blocked on a frozen thread's lock; if so, thaw all threads (VS's slipping) up to
+     10 s total; otherwise abort and say so. An aborted call can leave a lock taken.
+3. **Parse and resolve** `{obj.Method(args)}`, `{ptr->Method(args)}`, `{Func(args)}`, `{Class::Static(args)}`. Args:
+   literals or expressions the evaluator already handles. Find the out-of-line copy by symbol
+   (`module!Class::Method`), using the object's runtime type from the data model so virtual calls dispatch like C++.
+   No symbol → "`Num` is inlined here, not callable". Overloads: pick by argument count, else error.
+4. **Results v1:** scalars only (bool, ints, enums, pointers, float, double). Class returned by value (`FString
+   GetName()`) waits: it needs hidden-pointer return space, and its destructor would never run, so every hit leaks.
+5. **Later, separate:** an Unreal rewrite table for inlined helpers that reads fields instead of calling (`Num()` →
+   `ArrayNum`, `IsZero()` → X/Y/Z == 0, `IsValid(p)` → null + flags check).
+
+User's calls to support: `IsValid()`, `Num()`, `IsZero()`, `GetNumCrawlers()`. Only the last is likely callable
+(game module, DebugGame unoptimized); the other three are `FORCEINLINE` and need step 5.
+
 ## Open issues
 
 - Unprefixed globals only resolve in modules whose symbols are loaded (patch 8). Write `UnrealEditor_Core!GEngineIni`.

@@ -127,10 +127,25 @@ Diagnostics:
   Suppress: [attribute_dll_deleted]
 ]]
 
--- writes .clangd if the project has none, and keeps it out of git on every branch
+-- .git/info/exclude ignores a path in this clone only, on every branch, without touching the tracked .gitignore
+local function add_git_exclude(root, line)
+	-- .git is a file in a worktree, so this only runs for a normal checkout
+	local exclude = root .. "/.git/info/exclude"
+	local current = read_file(exclude)
+	if current and not vim.tbl_contains(vim.split(current, "\r?\n"), line) then
+		local out = io.open(exclude, "ab")
+		if out then
+			out:write(((current == "" or current:sub(-1) == "\n") and "" or "\n") .. line .. "\n")
+			out:close()
+		end
+	end
+end
+
+-- writes .clangd if the project has none (or an empty one, which clangd rejects), and keeps it out of git on every branch
 local function ensure_clangd_config(root)
 	local path = root .. "/.clangd"
-	if vim.uv.fs_stat(path) then
+	local stat = vim.uv.fs_stat(path)
+	if stat and stat.size > 0 then
 		return false
 	end
 	local file = io.open(path, "wb")
@@ -140,18 +155,55 @@ local function ensure_clangd_config(root)
 	file:write(CLANGD_CONFIG)
 	file:close()
 
-	-- .git is a file in a worktree, so this only runs for a normal checkout
-	local exclude = root .. "/.git/info/exclude"
-	local current = read_file(exclude)
-	if current and not vim.tbl_contains(vim.split(current, "\r?\n"), ".clangd") then
-		local out = io.open(exclude, "ab")
-		if out then
-			out:write((current == "" or current:sub(-1) == "\n") and ".clangd\n" or "\n.clangd\n")
-			out:close()
-		end
-	end
+	add_git_exclude(root, ".clangd")
 	return true
 end
+
+-- the Neovim source code accessor plugin's source lives in this config; each project gets its own plugin folder
+-- (so Binaries/Intermediate stay per project) with Source junctioned back here
+local NVIM_PLUGIN = "NeovimSourceCodeAccess"
+
+local function install_nvim_plugin(root)
+	local src = vim.fn.stdpath("config") .. "/unreal/" .. NVIM_PLUGIN
+	local dst = root .. "/Plugins/" .. NVIM_PLUGIN
+
+	vim.fn.mkdir(dst, "p")
+
+	-- copied, not linked: a write that replaces the file would leave a hard link pointing at the old one
+	local ok, err = vim.uv.fs_copyfile(src .. "/" .. NVIM_PLUGIN .. ".uplugin", dst .. "/" .. NVIM_PLUGIN .. ".uplugin")
+	if not ok then
+		return false, "copying the .uplugin failed: " .. tostring(err)
+	end
+
+	-- a junction needs no admin rights or Developer Mode, unlike a symlink
+	if not vim.uv.fs_lstat(dst .. "/Source") then
+		ok, err = vim.uv.fs_symlink(src .. "/Source", dst .. "/Source", { junction = true })
+		if not ok then
+			return false, "linking Source failed: " .. tostring(err)
+		end
+	end
+
+	add_git_exclude(root, "/Plugins/" .. NVIM_PLUGIN .. "/")
+	return true, dst
+end
+
+vim.api.nvim_create_user_command("UnrealInstallNvimPlugin", function(opts)
+	local root = opts.args ~= "" and vim.fs.normalize(vim.fn.fnamemodify(opts.args, ":p")):gsub("/$", "")
+		or find_unreal_root()
+	if not root or #vim.fn.glob(root .. "/*.uproject", false, true) == 0 then
+		vim.notify("No .uproject in " .. tostring(root), vim.log.levels.ERROR)
+		return
+	end
+	local ok, result = install_nvim_plugin(root)
+	vim.notify(
+		ok and ("Installed Neovim source code accessor in " .. result) or result,
+		ok and vim.log.levels.INFO or vim.log.levels.ERROR
+	)
+end, {
+	nargs = "?",
+	complete = "dir",
+	desc = "Link the Neovim source code accessor plugin into an Unreal project",
+})
 
 -- what clangd's flags depend on: each source file and a hash of its .rsp. The generator renumbers the .rsp files
 -- between runs (GameAnalyticsEditor.4.rsp becomes .5), so comparing the raw JSON would restart clangd for nothing
@@ -469,16 +521,19 @@ vim.api.nvim_create_user_command("UnrealDetach", function()
 	detach_debugger()
 end, { desc = "Detach the debugger and leave the Unreal editor running" })
 
--- Windows kills a debugged process when its debugger exits, and lldb-dap exits with Neovim. Detach first,
--- and wait for it, since Neovim won't run callbacks once VimLeavePre returns
-vim.api.nvim_create_autocmd("VimLeavePre", {
+-- Neovim kills the debug adapter when it exits; killed mid-session, the adapter leaves the editor frozen.
+-- nvim-dap's own ExitPre hook disconnects with a 0.1 s timeout and then kills the adapter, but detaching from
+-- a running editor takes ~0.7 s. This autocmd is created at startup, before nvim-dap loads, so it runs first:
+-- detach fully, and nvim-dap's hook finds no session left. ExitPre also fires for a :qa that then stops on
+-- unsaved buffers, so that detaches too
+vim.api.nvim_create_autocmd("ExitPre", {
 	group = vim.api.nvim_create_augroup("unreal_debug", { clear = true }),
 	callback = function()
 		local done = false
 		detach_debugger(function()
 			done = true
 		end)
-		vim.wait(5000, function()
+		vim.wait(20000, function()
 			return done
 		end, 50)
 	end,
@@ -723,22 +778,17 @@ local function attach_to(pid, config)
 		vim.notify("The debugger is already attached", vim.log.levels.WARN)
 		return
 	end
+	-- the first attach to a freshly started editor can take ~20 s while the symbol cache warms up
 	vim.notify(string.format("Attaching the debugger to the Unreal editor (PID %d, %s)", pid, config))
-	-- by default LLDB reads the symbols of all ~1150 editor DLLs before the attach answers: minutes and over
-	-- 15 GB for a DebugGame editor. preload-symbols off stops it loading each DLL's symbol table as the DLL
-	-- loads. On demand, it reads line tables first, and a DLL's full debug info only once a breakpoint,
-	-- stack frame or name lookup lands in it
-	local init_commands = {
-		"settings set target.preload-symbols false",
-		"settings set symbols.load-on-demand true",
-	}
-	vim.list_extend(init_commands, formatter_commands(engine))
+	-- dap-dbgeng loads the engine's Unreal.natvis itself, so FString, TArray, ... need no setup here.
+	-- stopAtEntry = false lets the editor run once nvim-dap has sent the breakpoints
 	require("dap").run({
 		name = "Unreal editor (" .. config .. ")",
-		type = "lldb",
+		type = "dbgeng",
 		request = "attach",
-		pid = pid,
-		initCommands = init_commands,
+		processId = pid,
+		stopAtEntry = false,
+		dbgengPath = "C:/Windows/System32/dbgeng.dll",
 	})
 end
 
@@ -969,6 +1019,103 @@ end, {
 	desc = "Regenerate Unreal's generated headers and compile_commands.json without compiling",
 })
 
+-- fixed pipe the editor's Neovim source code accessor sends files to
+local UNREAL_PIPE = [[\\.\pipe\nvim-unreal]]
+
+-- Win32 calls for raising the terminal Neovim runs in. Prefixed type names so they can't clash with another
+-- plugin's cdef, and pcall because cdef throws when this file is sourced a second time
+local ffi = require("ffi")
+pcall(ffi.cdef, [[
+	typedef struct { long dx; long dy; unsigned long mouseData; unsigned long dwFlags; unsigned long time; uintptr_t dwExtraInfo; } UnrealMouseInput;
+	typedef struct { unsigned long type; union { UnrealMouseInput mi; char pad[32]; }; } UnrealInput;
+	void* GetConsoleWindow(void);
+	void* GetWindow(void* hwnd, unsigned int cmd);
+	int IsIconic(void* hwnd);
+	int ShowWindow(void* hwnd, int cmd);
+	int SetForegroundWindow(void* hwnd);
+	unsigned int SendInput(unsigned int count, UnrealInput* inputs, int size);
+]])
+local user32 = ffi.load("user32")
+
+local GW_OWNER, SW_RESTORE, INPUT_MOUSE, MOUSEEVENTF_MOVE = 4, 9, 0, 0x0001
+
+-- Neovim has no window of its own. Under Windows Terminal, GetConsoleWindow returns a hidden pseudo-console window
+-- owned by the real terminal window; under the old console host it is the real window and has no owner
+local function raise_terminal()
+	local console = ffi.C.GetConsoleWindow()
+	if console == nil then
+		return -- a GUI frontend, or no console at all
+	end
+	local owner = user32.GetWindow(console, GW_OWNER)
+	local target = owner ~= nil and owner or console
+
+	if user32.IsIconic(target) ~= 0 then
+		user32.ShowWindow(target, SW_RESTORE)
+	end
+
+	-- Windows ignores SetForegroundWindow from a background process unless that process sent the last input event.
+	-- A zero-distance mouse move counts as input and moves nothing
+	local input = ffi.new("UnrealInput[1]")
+	input[0].type = INPUT_MOUSE
+	input[0].mi.dwFlags = MOUSEEVENTF_MOVE
+	user32.SendInput(1, input, ffi.sizeof("UnrealInput"))
+	user32.SetForegroundWindow(target)
+end
+
+-- a window holding an ordinary file: not a float (the build menu) and no special buftype (build log, terminal, help)
+local function is_file_window(win)
+	return vim.api.nvim_win_get_config(win).relative == "" and vim.bo[vim.api.nvim_win_get_buf(win)].buftype == ""
+end
+
+-- a file window already showing path, checking the current window, then the current tab, then the other tabs.
+-- Windows paths compare case-insensitively, and Unreal's casing doesn't always match the buffer name's
+local function find_file_window(path)
+	local target = vim.fs.normalize(vim.fn.fnamemodify(path, ":p")):lower()
+	local wins = { vim.api.nvim_get_current_win() }
+	vim.list_extend(wins, vim.api.nvim_tabpage_list_wins(0))
+	for _, tab in ipairs(vim.api.nvim_list_tabpages()) do
+		vim.list_extend(wins, vim.api.nvim_tabpage_list_wins(tab))
+	end
+	for _, win in ipairs(wins) do
+		local name = vim.api.nvim_buf_get_name(vim.api.nvim_win_get_buf(win))
+		if is_file_window(win) and name ~= "" and vim.fs.normalize(name):lower() == target then
+			return win
+		end
+	end
+end
+
+-- the [No Name] buffer of a fresh Neovim, which a new tab would just leave behind
+local function is_blank_window(win)
+	local buf = vim.api.nvim_win_get_buf(win)
+	return is_file_window(win)
+		and vim.api.nvim_buf_get_name(buf) == ""
+		and not vim.bo[buf].modified
+		and vim.api.nvim_buf_line_count(buf) == 1
+		and vim.api.nvim_buf_get_lines(buf, 0, 1, false)[1] == ""
+end
+
+-- called by the editor through `nvim --server <pipe> --remote-expr "v:lua.UnrealOpen(...)"`
+function _G.UnrealOpen(path, line, col)
+	vim.cmd("stopinsert")
+	local win = find_file_window(path)
+	if win then
+		-- also switches tab, and leaving the build menu's float closes it through its WinLeave autocmd
+		vim.api.nvim_set_current_win(win)
+	elseif is_blank_window(0) then
+		vim.cmd.edit(vim.fn.fnameescape(path))
+	else
+		vim.cmd.tabedit(vim.fn.fnameescape(path))
+	end
+	if line and line > 0 then
+		line = math.min(line, vim.api.nvim_buf_line_count(0))
+		vim.api.nvim_win_set_cursor(0, { line, math.max((col or 1) - 1, 0) })
+		vim.cmd("normal! zz")
+	end
+	-- a failed raise shouldn't turn a successful open into an error in the editor
+	pcall(raise_terminal)
+	return ""
+end
+
 local refresh_group = vim.api.nvim_create_augroup("unreal_startup", { clear = true })
 
 -- opening Neovim in the project is when stale headers from a branch switch show up
@@ -976,6 +1123,8 @@ vim.api.nvim_create_autocmd("VimEnter", {
 	group = refresh_group,
 	callback = function()
 		if find_unreal_root() then
+			-- a second Neovim in the same project finds the pipe taken; the first one keeps it
+			pcall(vim.fn.serverstart, UNREAL_PIPE)
 			refresh_generated_headers()
 		end
 	end,
@@ -1913,4 +2062,5 @@ end
 return {
 	status = status,
 	status_color = status_color,
+	raise_terminal = raise_terminal,
 }

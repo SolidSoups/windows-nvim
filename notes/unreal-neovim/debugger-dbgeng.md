@@ -1,0 +1,389 @@
+# Debugger: dap-dbgeng (patched fork)
+
+Goal: attach nvim-dap to a running Unreal editor with breakpoints, conditions, logpoints, hit counts, hover and
+readable Unreal types, without LLDB's memory blowup (see `debugger-lldb.md`). Hard memory cap: 5 GB.
+
+## Pieces
+
+| Piece | Where |
+|---|---|
+| Adapter fork (C++, CMake + vcpkg) | `~/src/dap-dbgeng`, branch `unreal-fixes`, upstream `github.com/svnscha/dap-dbgeng` v0.3.0 (MIT) |
+| Build | `~/src/dap-dbgeng/build.cmd`: finds Visual Studio through `vswhere`, uses its vcpkg, CMake and Ninja, release preset |
+| Adapter exe | `~/src/dap-dbgeng/build/windows-x64-release/src/dap-dbgeng.exe` |
+| Engine | Windows' own `C:/Windows/System32/dbgeng.dll` (pass `dbgengPath`; the adapter can't find it on its own) |
+| Test scripts | `~/src/dap-dbgeng/tools/unreal/` (see "Testing") |
+| Neovim side | wired 2026-12-13: `dap.adapters.dbgeng` in `lua/plugins/dap.lua`, `attach_to` in `lua/config/unreal.lua` (see "Neovim integration") |
+
+The adapter runs with no arguments and speaks DAP over stdio. Attach arguments: `processId`, `stopAtEntry`,
+`dbgengPath`, `symbolPath`, `sources`, `trace`.
+
+## Why dbgeng
+
+dbgeng (the WinDbg engine) loads a module's PDB only when something needs that module: a stack frame in it, a
+breakpoint in it, or a name looked up in it. LLDB opened all 1,000+ PDBs on attach.
+
+## Measurements (DarkSwarm DebugGame editor, adapter private memory)
+
+| Situation | Unpatched v0.3.0 | Patched |
+|---|---|---|
+| Attach | 0.3 s, 0.03 GB | same |
+| First stop at a breakpoint, stack shown | 0.69 GB | 0.13–0.69 GB (depends on modules in the stack) |
+| Breakpoint set after attach | hang, 9.7 GB after 9 min, never answered | 0.0–0.1 s |
+| Condition false / true | never answered (same hang) | no stop in 6 s / stop in 0.2 s |
+| Logpoint `LP TickType={TickType}` | rejected | 31 lines in 5 s, no stops, 0.15 GB |
+| Watch on a local (`TickType`) | instant, `PlatformAndInput (0n2)` | same |
+| Watch on an unprefixed global (`GEngineIni`) | 25 s, +0.1 GB, all-module search | fails fast unless its module is loaded; `UnrealEditor_Core!GEngineIni` → `"Engine"` in 0.5 s |
+| Hover | always empty | `TickType` → `PlatformAndInput (0x2)` in 0.0 s |
+| Locals (scopes) | eager tree, `class FString` | 0.1 s, natvis, lazy children, 0.15 GB |
+| `ld *` (every module's symbols) | 9.7 GB | aborted at the soft limit (0.71 GB with a 700 MB test limit) |
+| Client gone without `disconnect` | editor killed | editor detached and keeps running |
+| Clean detach while stopped with breakpoints | 0.3–0.7 s, editor keeps running | same |
+| Adapter killed while attached | editor dies | editor survives but frozen (see "Rescue") |
+
+## Root causes found
+
+1. **Bare-path breakpoints search every module.** The adapter set every source breakpoint as `` bu `C:\full\path.cpp:line` ``.
+   Once the engine is attached (knows all modules), that makes it load every module's line table to find the file:
+   minutes and gigabytes. It only looked fast when set before the attach finished. This was the "conditional
+   breakpoint hang"; conditions had nothing to do with it.
+2. **`/w "cond"` was redundant.** The adapter already evaluates DAP conditions itself on each hit (`dx (cond)` in the
+   hit frame, auto-continue if false), so passing `/w` to the engine only added a second parse.
+3. **The `Breakpoint` event callback always returns `DEBUG_STATUS_BREAK`** (`debugger_session.cpp`), overriding the
+   engine's own decision. Engine-side `bp ... "gc"` typed in the debug console always stops. DAP breakpoints don't
+   need it changed. Not fixed.
+4. **Hover is empty on purpose.** `dap_server_evaluate.cpp` answers every `context: "hover"` with `""`.
+5. **Variables, watch and hover ignore natvis.** They read values through `IDebugSymbolGroup2`, which shows
+   `class FString`. `dx` (the data model) does apply natvis: after `.nvload Unreal.natvis`, `dx GEngineIni` shows
+   `"Engine"` and `dx this->SlateWindows` shows `Num=1, Max=4` with expandable elements.
+6. **The first "stopped" event is early.** It arrives before the engine has really attached (frame is a bare
+   address, module list empty, engine commands fail). The real attach stop in `ntdll!DbgBreakPoint` comes after one
+   `continue`. It also stops there with `stopAtEntry: false`.
+7. **Kill-on-exit.** A debugger process dying kills its debuggee. `DebugSetProcessKillOnExit(FALSE)` does nothing
+   here (it covers kernel32's debug object, dbgeng owns its own). `AddProcessOptions(DEBUG_PROCESS_DETACH_ON_EXIT)` works.
+8. **Column breakpoints are impossible.** `llvm-pdbutil dump -l` on DarkSwarm's PDB shows line → address only; MSVC
+   writes no column data. Alternatives: function breakpoint on the lambda, step in, instruction breakpoint.
+9. **Headers span modules.** Engine headers (`ArrayView.h`, `StringBuilder.h`) have line entries inside DarkSwarm's own
+   module, so a breakpoint in a header belongs to several modules. The module guess (patch 1) picks only one.
+10. **Clean adapter exit killed attached targets (2026-12-12, lost editor pid 9116).** `terminate_debuggee_on_dispose_`
+    defaults to `true` and only kernel attach cleared it. When the client goes away without a `disconnect` request
+    (test script crash, Neovim closed), the adapter reads end-of-input, runs its destructor and calls
+    `EndSession(DEBUG_END_ACTIVE_TERMINATE)`. Patch 4 (detach on exit) only covers the adapter being killed.
+    Fixed by patch 6.
+11. **The data model evaluator is plain C++, not `dx`.** `EvaluateExpression` rejects `@$curframe` ("Expected
+    expression"), `Debugger.Sessions` ("Unable to bind name", even with the root namespace as binding object) and
+    `Module!symbol` ("Unexpected token at '!GEngineIni'"). `dx` rewrites those itself.
+12. **Evaluating a name the frame can't bind searches all symbols.** Evaluating each local by name made one `scopes`
+    request run 4 CPU-minutes in `dbghelp!SymEnumSymbolsExW` + name undecoration (memory flat at 0.6 GB). Some local
+    (compiler-made names like `__CsvProfilerStat1626` are suspects) missed the frame lookup and fell back to a global
+    search. Locals must come from `Debugger.State.DebuggerVariables.curframe.LocalVariables` walked by key, never by
+    name. Hover of an unknown word (`g`) costs ~1.5 s for the same reason.
+13. **Unloading symbols on a live Unreal target cannot be undone (2026-12-12).** `.reload /u` drops the modules;
+    `.reload` does not bring them back, `.reload /s` does but with export symbols only ("Unable to verify timestamp"),
+    and so does `.reload name=base,size,ts`, `ld`, `.reload /f`, with or without `SYMOPT_LOAD_ANYTHING`. Unreal
+    zeroes PE timestamps (`Timestamp: unavailable (00000000)`); at attach the PDB matched through the load event's
+    file handle, which a reload doesn't have. So the memory guard aborts work instead of unloading.
+14. **A breakpoint in a file no loaded module owns still takes the bare-path search (2026-12-13, stress test).**
+    `guess_owning_module` finds nothing for `C:\nope\missing.cpp`, so `set_source_breakpoints`
+    (`debugger_session_breakpoints.cpp:159`) sends a bare `` bu `path:line` ``. The engine reads every module's line
+    tables: 1.0 → 3.65 GB over ~4 min, CPU pegged, every later request queued behind it (disconnect included).
+    `SYMOPT_NO_UNQUALIFIED_LOADS` does not cover line lookups. The 4 GB watchdog never fired before the adapter was
+    killed. Real-world triggers: a breakpoint in a plugin whose module isn't loaded yet, or in a file outside the
+    engine and project.
+15. **A watch falls back to running the text as an engine command (2026-12-13).** `dap_server_evaluate.cpp:178-181`:
+    when the data model and the symbol group both fail, a watch runs `.frame N;<text>`. A watch of `bc *` cleared
+    every breakpoint. `g`/`p`/`t` are blocked by `is_execution_control_command`; nothing else is.
+16. **An adapter killed while the editor is stopped at a breakpoint crashes the editor later (2026-12-13, lost test
+    editor pid 14820).** The stopped thread is inside a breakpoint exception the kernel is waiting for the debugger to
+    answer. When the debugger dies the answer never comes; after the threads are resumed (rescue, below) the exception
+    is unhandled: crash `0x80000003` at `FSlateApplication::Tick+0x104` (the test line), read from the editor's
+    minidump with the adapter's `dumpFile` attach. The rescue only works for a pause stop. Cause this time: Claude
+    Code's `TaskStop` on the test script kills its process tree, adapter included.
+17. **Client gone while the editor runs → adapter stays attached (upstream bug, 2026-12-13).** `~dap_server` calls
+    `dispose_debugger_session()`, which queues teardown on the engine thread (`dispatcher_.invoke`). That thread is
+    inside `WaitForDebugEvent` while the target runs, so teardown waits for the editor's next debug event. The
+    adapter logs "dap-dbgeng exiting" and then sits there still attached (stacks: thread 1 in
+    `ntdll!ZwWaitForDebugEvent`, main thread on a condition variable). The `disconnect` handler avoids this by calling
+    `session.interrupt()` first (`dap_server.cpp:344-356`); the destructor path doesn't. A breakpoint hit in that
+    window freezes the editor with nobody to resume it. Proof: `DebugBreakProcess(editor)` made the stuck adapter
+    exit at once, editor kept running.
+18. **`continue`/`pause` reject a thread id that has exited.** `dap_server_continue.cpp:33` calls
+    `set_current_thread(thread_id)` before `continue_()`; a dead id fails with "Could not resolve engine thread id"
+    even though the response says `allThreadsContinued`. A pause stop names the injected break-in thread (alive
+    during the stop, gone after), so a client that reuses an old id gets stuck. nvim-dap uses the latest stop's id,
+    so it's low risk there.
+
+## Fork patches (`~/src/dap-dbgeng`, branch `unreal-fixes`)
+
+1. **Module-qualified breakpoints**: `debugger_session_breakpoints.cpp`, `guess_owning_module`. Walks the file's
+   folders from the deepest up; the first loaded module named `<folder>` or `*_<folder>` wins
+   (`Runtime/Slate/...` → `UnrealEditor_Slate`, `Source/DarkSwarm/...` → `UnrealEditor_DarkSwarm`). Runs `ld <module>`
+   then `` bu `module!path:line` ``. No match or no modules yet → old bare-path behavior.
+2. **No `/w`**: same file; conditions are only evaluated by the adapter on hit.
+3. **Logpoints**: `dap_server_set_breakpoints.cpp` accepts `logMessage`; `dap_server.cpp`
+   `try_auto_continue_conditional_breakpoint_hit` checks the condition, then formats `{expr}` (watch formatting via
+   `get_local_value`, `{{`/`}}` literal), sends an output event and auto-continues. `supportsLogPoints = true`.
+4. **Detach on exit**: `debugger_session_execution.cpp` `wait_for_event` calls
+   `client_->AddProcessOptions(DEBUG_PROCESS_DETACH_ON_EXIT)` after each `WaitForEvent`.
+
+5. **Data model values** (`debugger_session_model.cpp`, commit `9628a1a`): locals, watch, hover, logpoint `{expr}`
+   and variable expansion read through `IDataModelManager` / `IDebugHostEvaluator2`, so natvis applies.
+   - Locals: `Debugger.State.DebuggerVariables.curframe` walked by `GetKeyValue`, then its `Parameters` and
+     `LocalVariables` keys (parameters first). Never evaluated by name (root cause 12).
+   - `Unreal.natvis` is `.nvload`ed from `<engine>/Engine/Extras/VisualStudioDebugging/` (found from any module under
+     `\Engine\Binaries\`) on first use; more files via `DAPDBGENG_NATVIS` (`;`-separated).
+   - Children are read on expand (`variable_container_kind::model`, one handle per value, dropped on resume).
+     Pointers expand to their target. Visualized objects get a `[Raw View]` child. Capped at 1000 children.
+   - `Module!sym` → `ld Module`, prefix dropped (root cause 11).
+   - Hover evaluates expressions only, never engine commands. Watch falls back to the old symbol-group path.
+   - Verified on editor 3736: scopes 0.1 s, 12 locals with `TickType = PlatformAndInput (0x2)` first, types unescaped
+     (`TGuardValue<bool,bool>`); watch `UnrealEditor_Core!GEngineIni` → `"Engine"` (FString), `this->SlateWindows` →
+     `Num=1, Max=4` expanding to `[0]` + `[Raw View]`; adapter 0.15–0.31 GB.
+6. **Detach on dispose** (commit `9628a1a`): `attach_process_native` sets `terminate_debuggee_on_dispose_ = false` and
+   `detach_debuggee_on_dispose_ = true`; the destructor calls `EndSession(DEBUG_END_ACTIVE_DETACH)`.
+7. **Hit counts** (`util/hit_condition.h`, commit `9628a1a`): Visual Studio rules. `N` / `== N` stop on the Nth hit
+   only; `>= N`, `> N`, `< N`, `<= N`; `% N` every Nth. Counted after the condition passes; counts restart when the
+   file's breakpoints are sent again. Invalid text → unverified with a message. Verified: `30` stopped on the 30th
+   hit (4.6 s) and not again; `% 10` logpoint printed 3 lines vs 30 for a plain one.
+8. **Memory cap** (`debugger_session_memory_guard.cpp`, `main.cpp`, commit `5d9e423`):
+   - `SYMOPT_NO_UNQUALIFIED_LOADS`: unbindable names search loaded modules only. Memory flat for `GWorld` with
+     Engine's symbols not loaded.
+   - Watchdog, soft limit 4096 MB (`DAPDBGENG_MEMORY_SOFT_MB`): above it, `SetInterrupt(DEBUG_INTERRUPT_EXIT)` aborts
+     the engine operation in progress (not while waiting for the target); fires again only after 256 MB more growth.
+     Test with 700 MB: `ld *` aborted at 0.71 GB after 12.7 s, then hover worked. Before: 9.7 GB.
+   - Job object hard cap 5120 MB (`DAPDBGENG_MEMORY_CAP_MB`). Confirmed applied ("Memory cap 3000 MB" in the log);
+     never driven into on purpose. Hitting it fails allocations inside the engine, likely crashing the adapter.
+9. **Stress-test fixes** (2026-12-13, commit `7a39902`, see root causes 14–18):
+   - Unknown-file breakpoints: `set_source_breakpoints` skips the bare `bu` when no module is guessed and more than
+     64 modules are loaded (`kMaxModulesForBareSourceSearch`); the breakpoint comes back unverified with "No loaded
+     module matches this file's folders…". 0.0 s instead of 4+ min and 3.6 GB. Trade-off: a breakpoint set before
+     its plugin module loads stays unverified until set again.
+   - Shutdown while running: `~dap_server` calls `interrupt()` before `dispose_debugger_session()` when the target
+     runs (user-mode only), like `disconnect` does. Adapter now exits with code 0 and the editor keeps running.
+   - Watch / clipboard never run their text as an engine command; the error is the data model's message. A watch
+     with no frameId is an error. Engine commands go in the Debug Console (repl).
+   - `continue` ignores a thread id it can't select (it resumes all threads anyway). Pause/continue 20/20.
+
+## Neovim integration (2026-12-13)
+
+User guide: `debugging-guide.md`. What the config does and why, each verified from a headless Neovim
+(`nvim --headless -c "luafile …"` in the DarkSwarm folder) against a live editor:
+
+| Piece | Where | Why |
+|---|---|---|
+| `dap.adapters.dbgeng`, `disconnect_timeout_sec = 15` | `dap.lua` `config` | adapter exe; nvim-dap kills the adapter when disconnect isn't answered in time |
+| Attach `type = "dbgeng"`, `processId`, `stopAtEntry = false`, `dbgengPath` | `unreal.lua` `attach_to` | no `initCommands`: the adapter loads `Unreal.natvis` itself |
+| `listeners.after.initialize["unreal_hover"]` sets `supportsEvaluateForHovers = true` | `dap.lua` | see root cause 19 |
+| `listeners.after.event_stopped["unreal_attach_break"]` continues the first stop if it's `0x80000003` | `dap.lua` | the attach break; uses `session:request("continue")`, see root cause 20 |
+| Exit hook on `ExitPre` (was `VimLeavePre`), waits 20 s | `unreal.lua` | see root cause 21 |
+| `<leader>dH` hit count, `<leader>dl` logpoint, `<F6>`/`<leader>dp` pause with a thread id | `dap.lua` keys | pause without an id opens a picker of ~90 threads |
+| F11 unbound in Windows Terminal (`"id": null, "keys": "f11"`) | WT `settings.json` | WT used F11 for fullscreen |
+
+Verified: attach 9 s (`:UnrealAttach` → running, attach break auto-continued); `<leader>dH` 20 → stop after 3.1 s;
+hover widget `TickType` → `PlatformAndInput (0x2)`, `bc` refused, breakpoint kept; `<F6>` → pause stop, no
+picker; `:UnrealDetach` → editor running; quitting Neovim while running or stopped at a breakpoint → detached in
+0.7 / 1.5 s, editor running, no extra suspend count.
+
+19. **The adapter reports `supportsEvaluateForHovers = false`** (upstream default, never changed). nvim-dap's hover
+    widget (`widgets.lua:406`) and dap-view's hover (`hover/eval.lua:17`) then use context `repl`, which runs the
+    word under the cursor as a debugger command. Fixed on the Neovim side; the clean fix is setting
+    `supports_evaluate_for_hovers = true` in `dap_server_initialize.cpp`.
+20. **nvim-dap handles a stop asynchronously.** In `listeners.after.event_stopped`, `stopped_thread_id` isn't set
+    yet, so `dap.continue()` opens its "Session active, but not stopped" menu (`dap.lua:1162`). In a headless test
+    that menu blocked Neovim for 4 minutes with the editor stopped. `session:request("continue")` is safe: nvim-dap
+    drops its own stop handling when the thread resumes (`session.lua:778`).
+21. **nvim-dap's `ExitPre` hook kills attached adapters after 0.1 s** (`dap.lua:1377`: it overrides
+    `disconnect_timeout_sec = 0.1`). Detaching from a running editor takes ~0.7 s, so the kill lands between the
+    break-in and the detach and leaves every editor thread one suspend count deeper: frozen editor after every
+    Neovim exit while attached. Reproduced 85 threads at `Suspend: 2`; with the hook on `ExitPre`
+    (created before nvim-dap loads, so it runs first): `Suspend: 1`, editor running. Lost (frozen) test editor
+    pid 3736 this way, six runs deep, game thread at the breakpoint.
+
+22. **Game-module breakpoints rejected in DebugGame (2026-12-13, found by the user, caused by patch 9).** A DebugGame
+    editor loads the game module as `UnrealEditor-DarkSwarm-Win64-DebugGame.dll`, which dbgeng names
+    `UnrealEditor_DarkSwarm_Win64_DebugGame`. `guess_owning_module` matches a folder (`DARKSWARM`) only as the whole
+    name or a `_DARKSWARM` suffix, so `Source/DarkSwarm/Subsystems/DS_BlueprintGameplaySubsystem.cpp` finds no
+    module. Before patch 9 that fell back to the slow bare search (which worked, slowly); since patch 9 it's
+    rejected with "No loaded module matches…". The stress test only used an engine file (engine modules have no
+    config suffix in a DebugGame editor), so it missed this. **Fixed in `9059cf1`**: `_Win64_<Config>` is stripped
+    before matching. Verified: `DS_BlueprintGameplaySubsystem.cpp:91` verified in 1.2 s.
+
+23. **The adapter stops on every first-chance exception except C++ EH (2026-12-13, user's first real session).**
+    `debugger_session.cpp:88` `Exception` returns `DEBUG_STATUS_BREAK` for anything but `0xE06D7363`. Unreal names
+    threads with `RaiseException(0x406D1388)` (the MSVC thread-naming exception) when a debugger is present, and
+    catches it itself, so starting PIE stops in `KERNELBASE!RaiseException+0x8A`. Seen in the headless tests too
+    (`<F6>` once reported "Paused on exception 0x406D1388"). Visual Studio reads the name and passes it on. **Fixed in `9059cf1`**:
+    a first-chance `0x406D1388` returns `DEBUG_STATUS_GO_NOT_HANDLED`. Verified with a small program that raises
+    and catches it every 200 ms (scratchpad `tn/threadname.cpp`): 30 raised in 6 s, no stops. Not yet seen in PIE.
+24. **Locals in a frame without symbols shows "The variables request requires a positive variablesReference."**
+    `scopes` returns a Locals scope with `variablesReference = 0` for frames like `KERNELBASE!RaiseException`;
+    dap-view requests it anyway and shows the error. **Fixed in `9059cf1`**: a scope with nothing to read is left
+    out. Verified: a pause stop at `ntdll!DbgBreakPoint` lists only Registers.
+
+25. **Breakpoints that exist before attaching blow up the adapter (2026-12-13, user's editor 392).** nvim-dap sends
+    every saved breakpoint between `attach` and `configurationDone`, while dbgeng is still at "wait with pending
+    attach" and no module is loaded. `guess_owning_module` finds nothing, and `get_modules().size()` is 0, under the
+    64-module limit from patch 9, so the breakpoint goes out as an unqualified `bp` and comes back verified. dbgeng
+    then tries it against each of the ~850 modules as they load: the adapter's dispatcher was busy for 100 s (a
+    second `setExceptionBreakpoints` went unanswered), memory rose to 5.1 GB, and the adapter died with a stack
+    overflow (`0xC00000FD`), leaving 87 editor threads at `Suspend: 2`. `rescue.py 392` brought the editor back.
+    My tests all set breakpoints after attaching, so none caught it. The real cause: `attach()` returned after the
+    first `WaitForEvent`, which ends at the attach's process event with 1 module known (checked on a test program:
+    1 module after `attach`, all at the break-in). **Fixed in `7934333`** ("Finish the attach at the
+    break-in"): `attach()` keeps waiting to the break-in exception (30 s limit, then interrupt). Verified on a test
+    editor with 3 breakpoints saved before `F5` (2 game, 1 engine): all verified, first stop (the engine one) 4 s
+    after `F5`, adapter peak 251 MB (was 5.1 GB). Bare attach 2.4 s, 1148 modules, no stray stop. The first attach
+    to a freshly started editor took 17 s (symbol cache warm-up). Side effect: the attach break no longer shows up
+    as a later "Paused on exception 0x80000003" stop, so `unreal_attach_break` in `dap.lua` now never fires; it's
+    harmless and can go.
+26. **Editor crashed during Step Out from `FDS_DamageShape::Single` (2026-12-13, user's session; cause not yet
+    pinned).** The user set the condition `Request.Target.Actor.DebugPtr != 0` on the comment line above
+    `FDS_DamageShape::Single(...)` in `UDS_BlueprintGameplaySubsystem::RequestDamageEvent`, stopped, went into
+    `Single`, pressed Step Out: `EXCEPTION_ACCESS_VIOLATION reading 0x6997bef8` at `DS_DamageTypes.h:45`
+    (`Shape.HitDirection = InHitDirection`). Crash folder `Saved/Crashes/UECC-Windows-11389792…`, read with the
+    adapter's `dumpFile` attach (scratchpad `dump2.py`). Evidence:
+    - `Single`'s 4th by-reference argument (stack slot `[rsp+0B0h]`) held `00000000'6997bef8`; the real address is
+      `000001e3'6997bef8` (that memory holds a unit vector, and the other three arguments are `000001e3'…`).
+    - The caller's line 91 starts at `RequestDamageEvent+0x13`, `48 8b 84 24 68 03 00 00` = `mov rax,[rsp+368h]`
+      (load `&Request`), then `add rax,30h` and `mov [rsp+20h],rax` (the stack argument). Only that argument comes
+      from `rax`. Run from one byte later, the bytes decode as `mov eax,[rsp+368h]`: upper half zeroed. That is the
+      exact damage. So the thread resumed from the breakpoint address **+1** after the original byte was back: a
+      breakpoint trap handled as a hard-coded `int 3` (skip one byte). Step Out only ran far enough to use the
+      pointer. The PDB line table (`llvm-pdbutil dump -l -modi=24`) puts the breakpoint on line 91 at section offset
+      `01384F93`.
+    - Not reproduced on a test program (scratchpad `skip/target.cpp`, the same call shape, data above 4 GB,
+      `/Od /Zi`). Single thread: plain, condition true, condition false, step in, step out, continue,
+      setBreakpoints churn while running: all clean, the instruction pointer equals the breakpoint address at every
+      stop and moves +8 after one instruction step.
+    - Four threads on one breakpoint (`target_mt.cpp`): a step gets cut short by another thread's breakpoint hit
+      (the stop reports the other thread). The cut-short thread keeps a stale trap. It later shows up as
+      "Paused on exception 0x80000004." (single step), and **the target dies with `0x80000003`/`0x80000004` right
+      after detach** in 4 of 5 scenarios (plain breakpoint + continue ×5 included). Same family as root cause 16. No
+      byte skip seen there either.
+    - Test editor 18268, `SlateApplication.cpp:1631` (`Tick+0x104`, game thread, engine code), DAP condition
+      `(int)TickType >= 0` (scratchpad `skip/editor_rip.py`): 15 rounds of stop → one instruction step → continue,
+      then 15 rounds of your flow (stop → step in → step out → continue), then 10 s of hits with a false condition,
+      5 s free, detach. **All clean**: `rip` equals the breakpoint address at all 30 stops, one instruction step
+      moves +7 (the instruction's length), step out lands back in `Tick`, the editor responds after detach. So the
+      skip is not in the plain condition/step/step-out path. Still untried: a condition on the game module
+      (DebugGame, unoptimized) through natvis (`TObjectPtr`'s `DebugPtr`), PIE running, and nvim-dap's requests
+      during the stop (dap-view's scopes, hover, watches).
+    - **Lead (later 2026-12-13):** `target.exe`, attached and stopped before setting the breakpoint (the fixed
+      `start()` in the fork's `tools/unreal`): Step In from a **conditional** breakpoint came back as "Paused on
+      breakpoint 0." at the same address in 2 of 4 runs instead of entering `Single`; plain breakpoints 0 of 7.
+      The step off a conditional breakpoint gets swallowed into a fresh hit, with the condition checked again inside
+      the Breakpoint callback mid step-off. Repro: `skiptest.py cond_true_step` several times.
+    - Suspects for the skip, untested: a stale breakpoint trap from the same family, and the condition being run
+      (`dx`) and `g` issued **inside dbgeng's Breakpoint callback** (`try_auto_continue_conditional_breakpoint_hit`,
+      `dap_server.cpp:481` → `auto_continue_after_hit`), before dbgeng has finished handling the hit.
+
+Testing gotchas from this round:
+
+- The editor process is `UnrealEditor-Win64-DebugGame`, not `UnrealEditor`: `Get-Process UnrealEditor` finds
+  nothing. List with `Get-Process | ? ProcessName -like 'UnrealEditor*'`.
+- `:UnrealAttach` attaches to the first editor found. With two editors open, it may not be the one you think.
+- CPU-time deltas don't tell a stopped editor from a running one (a stopped editor showed 0.6 s / 3 s).
+  `(Get-Process -Id N).Responding` does: a stopped or frozen editor's window stops answering.
+- Suspend counts: attach, `~`, detach (scratchpad `stacks.py` logic). All threads at 1 = only the inspecting
+  session; 2+ = leaked counts.
+- A headless Neovim's server pipe is `\\.\pipe\nvim.<pid>.0`: `nvim --server … --remote-expr` and
+  `--remote-send '<Esc>'` inspect or unstick it without killing it (and its adapter).
+- The old `dbgeng_short.py` `start()` predated `7934333`: it continues past an "early" stop and waits 15 s for a
+  second one that no longer comes. So it returns after ~17 s with the **editor running**, and the next `continue`
+  fails with "The debuggee is already running." Scripts built on it must wait for the first stop instead of
+  sending `continue` (cost me two false "no stop" runs on 2026-12-13). Fixed in the fork's copy.
+- In bash, start headless Neovim directly; `Start-Process -ArgumentList` splits `luafile <path>` into two args.
+
+## Open issues
+
+- Unprefixed globals only resolve in modules whose symbols are loaded (patch 8). Write `UnrealEditor_Core!GEngineIni`.
+- Hover of a word that isn't a variable takes ~1.5 s (search of loaded modules). A watch that fails in the data model
+  tries the symbol group, then errors (no command fallback since patch 9).
+- Hit counts and logpoints run at ~6 hits/s on the test line (each hit is a real stop + continue in the adapter).
+  Unclear whether that is the adapter's overhead or the background editor's tick rate.
+- Header breakpoints land in one module only (root cause 9).
+- Module guess misses → breakpoint unverified (patch 9). No retry when the module loads later: set it again.
+- Type names are HTML-escaped only on the old symbol-group path (registers, watch fallback).
+- Upstream-side fixes still worth making in the fork: advertise `supportsEvaluateForHovers` (root cause 19); the
+  Neovim config works around it for now.
+- `:UnrealAttach` picks the first editor when several run; no picker.
+- Logpoint cost per hit not measured (each hit is a real stop + eval + continue inside the adapter; ~6 hits/s seen,
+  probably the background editor's tick rate).
+- Engine-side console breakpoints always stop (root cause 3).
+- Root cause 26: a breakpoint resumed one byte late corrupts the editor's registers (crash in the user's Step Out).
+  Not reproduced on a test program or on a test editor's engine line (both clean). Next: the user's own line in the
+  game module with PIE running, ideally with `dap.set_log_level("TRACE")` so nvim-dap's requests are logged.
+- Root cause 26: with several threads on one breakpoint, detaching can leave a stale single-step/breakpoint trap
+  that kills the target (seen on `target_mt.exe`, not yet on the editor).
+
+## Rescue: editor frozen after the adapter died
+
+With detach-on-exit, a killed adapter leaves the editor alive but suspended if it was stopped (CPU time stops moving,
+`Responding = False`). Each dead session leaves one extra suspend count per thread. Fix: attach again, run `~` to see
+`Suspend: N`, run `~*m` N-1 times (the current session's own count is undone by the detach), then detach.
+Tested once: editor came back. **Only after a pause stop.** If the editor was stopped at a breakpoint, it crashes
+with `0x80000003` a few seconds after the rescue (root cause 16): save nothing, it's gone. Script:
+`rescue.py` logic is `start()`, `~`, `~*m` × (max suspend − 1), `finish()`.
+
+## Testing
+
+Scripts in the fork's `tools/unreal/` (moved there 2026-12-13 with repo-relative paths; the fork's
+`docs/unreal/development.md` has the current list; Python 3.14 at `~/AppData/Local/Python/bin/python.exe`, run with `-I`):
+
+- `launch_editor.ps1 -Project <uproject>`: starts a DebugGame editor, waits for the window + 30 s, prints the pid.
+- `dbgeng_probe.py`: DAP client (`Dap` class), memory sampling, `alive(pid)`. Adapter path from `DAPDBGENG` env var,
+  default the fork's exe. Also the original six-test run.
+- `dbgeng_short.py <pid> detach|logpoint|condition`: one isolated session per test. `start()` waits for the
+  attach stop (one stop since `7934333`). `finish()` detaches and never kills a stuck adapter.
+- `dbgeng_patched.py <pid> <adapter.exe>`: DAP-level conditions + logpoints on `SlateApplication.cpp:1631`.
+- `dbgeng_model.py <pid>`: one stop on the test line; locals, expansion, hover, watch through the data model.
+- `dbgeng_hits.py <pid>`: hit condition `30`, `% 10` logpoint vs plain logpoint, invalid hit condition.
+- `dbgeng_memory.py <pid> [soft_mb] [cap_mb]`: unqualified names, then `ld *` under a low soft limit
+  (`700 3000` for a quick run); prints the watchdog's log lines.
+- `killtest.py <pid>`: kill the adapter while attached; then a breakpoint set after attach.
+- `dap_probe.py`: the old lldb-dap harness; stays in this notes folder (`tools/`), not in the fork.
+- `rescue.py <pid>`, `dump.py <dmp> [command …]`, `root-cause-26/`: see the fork's `development.md`.
+- `dbgeng_stress.py <pid> [phase ...]`: run with `-I -X utf8`. Phases `cycles stops burst bad churn logpoint exits`,
+  plus opt-in `unknownfile`. Checks after each phase that the editor is alive and burning CPU (not suspended).
+
+### Stress results (2026-12-13, adapter at commit `5d9e423`)
+
+| Phase | Result |
+|---|---|
+| cycles: 10 × attach, stop, scopes, detach | pass; ≤ 4.4 s each, ≤ 0.15 GB |
+| stops: 150 stops × (stack 20, scopes, locals, expand, hover, watch) | pass; 0.15 → 0.15 GB, stale ref refused |
+| burst: 300 requests sent without waiting | pass; all answered in 0.2 s |
+| bad: 23 hostile requests | pass except `bc *` as a watch (root cause 15); 10k-char hover 1.7 s |
+| bad: breakpoint in an unknown file | **fail**: never answered, 3.65 GB, queue blocked (root cause 14) |
+| churn: 60 `setBreakpoints` while running | pass; 0.8 s total, no stray stops |
+| churn: 20 × pause/continue | 2/20: script reused a dead thread id (root cause 18) |
+| logpoint `LP {TickType}` for 60 s | pass; 362 lines (6.0/s), every value evaluated, 0.136 GB flat |
+| exits: stdin closed while stopped | pass; adapter exits, editor runs |
+| exits: stdin closed while running | **fail**: adapter stays attached (root cause 17) |
+| exits: stdin closed mid-request | not run (blocked by the previous case) |
+
+Lost one test editor (pid 14820) to root cause 16 during the run.
+
+After patch 9 (same day, editor pid 21868): **52/52 pass** in 211 s. Per-stop work p50 0.01 s, max 0.14 s; adapter
+0.147 GB flat over 150 stops; `bc *` watch refused; unknown-file breakpoint unverified in 0.0 s at 0.03 GB;
+pause/continue 20/20; all three abrupt exits → adapter exit code 0, editor running. `dbgeng_model.py` and
+`dbgeng_hits.py` still pass (GEngineIni watch 0.5 s, hit count 30, ratio 30/3).
+
+Test line: `Engine/Source/Runtime/Slate/Private/Framework/Application/SlateApplication.cpp:1631` in
+`FSlateApplication::Tick`, hit every frame, local `TickType`.
+
+## Gotchas
+
+- **Test scripts must always disconnect**, even when an assertion fails: wrap the body in `try/finally: finish()`.
+  A crashed script closes the adapter's stdin; before patch 6 that killed the editor (root cause 10).
+- **Never stop a test script with Claude Code's `TaskStop`** (or anything that kills the process tree): the adapter is
+  a child and dies with it. Let a stuck script finish, or close the adapter's stdin.
+- **Never wrap a test in `timeout`** or otherwise kill the adapter: before patch 4 that killed the editor (lost two
+  editors that way), after it the editor freezes.
+- Engine commands need the module: `` bp `UnrealEditor_Slate!SlateApplication.cpp:1631` `` after `ld UnrealEditor_Slate`.
+  A bare file name returns "could not be resolved" because the symbols aren't loaded yet.
+- dbgeng shows `UnrealEditor-Slate.dll` as module `UnrealEditor_Slate` (dash → underscore).
+- vcpkg + deep folders hit the 260-character path limit (`C1083: Cannot open compiler generated file: ''`). Pass
+  `-DVCPKG_INSTALL_OPTIONS=--x-buildtrees-root=<short dir>` to configure; it's a CMake variable, not an env var.
+  `~/src/dap-dbgeng` is short enough without it.
+- `cmd //c build.cmd` from Git Bash starts in the caller's folder; the script does `cd /d "%~dp0"` first.
+- The repo has its own upstream `CLAUDE.md`: project docs, not instructions for this setup.

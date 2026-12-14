@@ -41,7 +41,8 @@ return {
                 section_separators = { left = '', right = '' },
                 disabled_filetypes = {
                     statusline = {},
-                    winbar = {},
+                    -- dap-view draws its tabs in the winbar; lualine's would hide them
+                    winbar = { 'unrealbuild', 'dap-view', 'dap-view-term', 'dap-repl' },
                 },
                 ignore_focus = {},
                 always_divide_middle = true,
@@ -85,9 +86,12 @@ return {
                 lualine_z = {},
             },
             tabline = {},
-            -- winbar = {
-            --   lualine_c = {'filename'}
-            -- },
+            winbar = {
+                lualine_c = { 'filename' },
+            },
+            inactive_winbar = {
+                lualine_c = { 'filename' },
+            },
             extensions = {}
         }
     end,

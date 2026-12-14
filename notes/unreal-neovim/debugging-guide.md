@@ -67,6 +67,15 @@ Use `{{` and `}}` for literal braces. Combine one with a hit count (`% 10`) to s
 `{expr}` and conditions read memory only: they cannot call functions, so `{Target.IsValid()}` prints
 `<error: ...>`. Read the fields the function would check instead (`{Target.Actor.DebugPtr}`).
 
+A **condition that can't be evaluated stops**, as in Visual Studio: a typo, a function call, or a variable the
+compiler optimized out at that line (engine code is optimized; `TickType` reads at the top of
+`FSlateApplication::Tick` but not a few lines down). If a "false" condition keeps stopping, check the variable in
+Locals at that stop.
+
+**Known gap:** stepping over (or out of) a call whose body hits a breakpoint with a false condition, a logpoint or an
+unmet hit count does not finish the step: the editor runs on to the next stop. Disable those breakpoints while you
+step through that code.
+
 **Hover and watch** take C++ expressions in the stopped frame: locals, `this->SlateWindows`, member chains,
 casts. Function calls (`Actor->GetName()`) are untested; read fields or expand the value instead. A global from a
 module whose symbols aren't loaded needs the module name: `UnrealEditor_Core!GEngineIni`,

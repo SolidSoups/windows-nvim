@@ -311,6 +311,40 @@ Testing gotchas from this round:
   sending `continue` (cost me two false "no stop" runs on 2026-12-13). Fixed in the fork's copy.
 - In bash, start headless Neovim directly; `Start-Process -ArgumentList` splits `luafile <path>` into two args.
 
+## Function calls in conditions, logpoints and watches (2026-12-14, not supported yet)
+
+User request: conditions and logpoints that call functions (`IsValid()`, `GetName()`). Probed with a small program
+(scratchpad `fn/fn.cpp`: free function `Twice(int)`, members `IsAlive()`, `Scaled(int)`, virtual `GetName()`;
+`probe.py` / `call.py`), System32 `dbgeng.dll` 10.0.26100.1 (dated 2024-04-01), adapter after patch 10:
+
+| Try | Result |
+|---|---|
+| watch / logpoint path (data model evaluator) `t.IsAlive()`, `t.Scaled(2)`, `t.GetName()` | error |
+| same path `Twice(4)` | **"succeeds" with the function's address**: the call is silently dropped. A condition `Twice(4) == 8` would compare an address. Should be an error |
+| `dx t.IsAlive()`, `dx t.Scaled(3)` | "Unspecified error (0x80004005)" |
+| `dx Twice(4)`, `dx t.GetName()` | "Object on left side of a call operation is not callable" |
+| `.call fn!Twice(4)` | "Thread is set up for call, 'g' will execute". The adapter's `continue` then reported no stop; `rax` afterwards `0x4c`, not 8: the return break isn't handled |
+| `.call fn!Thing::IsAlive(&t)` | rejected |
+| data-model methods: `Count()`, `Where(m => …)`, `@$curthread.ToDisplayString()` | work |
+| `dx t.Health.ToDisplayString() == "75"` | `true` (works on ints) |
+| `ToDisplayString()` on a struct / `wchar_t*` | "Unable to bind name" / "Unspecified error". Untested on natvis'd Unreal types (`FString`, `FName`) |
+
+Conclusions: this engine's data model does not run target code. Real calls need func-eval in the adapter (set up
+the call frame, run only the stopped thread to a return breakpoint with a timeout, read `rax`/`xmm0`, restore the
+context), the way Visual Studio does it. Limits even then: Unreal's `FORCEINLINE` helpers (`IsValid`, `GetFName`,
+`GetName`) have no out-of-line copy to call in optimized engine modules, and a call that takes a lock another
+(frozen) thread holds deadlocks. No newer dbgeng (WinDbg app or Windows SDK debuggers) is installed here to check
+whether newer data-model builds call functions.
+
+**Newer engine checked, same answer (2026-12-14).** Installed WinDbg 1.2612.1001.0 (`winget install
+Microsoft.WinDbg`, 1.23 GB; engine at `C:/Program Files/WindowsApps/Microsoft.WinDbg_1.2612.1001.0_x64__8wekyb3d8bbwe/amd64/dbgeng.dll`,
+10.0.29708.1000). Through the adapter (`dbgengPath` → that dll, scratchpad `fn/engine_probe.py`) every row above is
+identical, including `Twice(4)` returning the address. WinDbg's own `cdb.exe` from the same package, run straight on
+`fn.exe` with no adapter: `dx t.IsAlive()` / `dx t.Scaled(3)` "Unspecified error", `dx Twice(4)` / `dx t.GetName()`
+"not callable", `?? t.IsAlive()` "Type is not struct/class/union for operator". Microsoft's `dx` and data-model docs
+never mention calling target code. So no dbgeng build calls functions; only func-eval written in the adapter will.
+The adapter attaches and evaluates fine on the new engine, so it's a drop-in if we ever want it.
+
 ## Open issues
 
 - Unprefixed globals only resolve in modules whose symbols are loaded (patch 8). Write `UnrealEditor_Core!GEngineIni`.

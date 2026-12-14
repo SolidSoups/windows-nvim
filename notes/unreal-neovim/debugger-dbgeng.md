@@ -255,6 +255,14 @@ Lessons from the run:
   "true condition" pass by accident. Conditions moved to 1631.
 - In this engine build, `TickType` reads at 1631 but not at 1648.
 
+**Why the editor died (crash report `Saved/Crashes/UECC-Windows-AFB845F1…_0000`, read 2026-12-15):** unhandled
+`0x80000003` on thread "FAsyncWriter_DarkSwarm" at `UnrealEditor_Core!FWindowsPlatformProcess::SleepNoStats+0`, the
+mt_condition breakpoint's address. The dump shows the original byte (`0f`) there, so the thread hit our `int3`, the
+event was still queued when the adapter removed the breakpoint and detached, and it was delivered with no debugger.
+Unreal's crash handler then exited with code 3. This is the late-hit family, not an engine break-in thread. Stray stops
+in the scenario logs come from many threads, the GameThread (`1634`) included, so most are late hits too (the logs
+have no addresses to split them).
+
 **Open, for the planner:** stray engine break-ins after a breakpoint update with many threads hitting a conditional
 breakpoint, which can kill the editor after detach. Candidate fix: count interrupts the adapter sent; an
 `0x80000003` in `ntdll!DbgBreakPoint` on a break-in thread with no interrupt outstanding is continued silently
@@ -566,7 +574,10 @@ user; the rest the planner decides and logs here.
 |---|---|---|
 | 2026-12-14 | 1 | Done before this log: logpoints evaluated outside the Breakpoint callback (patch 11), plus the silent-stop pause/edit fix. Results above ("Step 1 built and measured", editor runs 1–2) |
 | 2026-12-14 | 26 | In progress when the planner started: conditions/hit counts/logpoints out of the callback, skipped hits resume with `gc` (`g` dropped a step in progress, 6/6 on a test program), `??` fallback for conditions. Planner told the programmer to finish it, run a 30-min editor test, clean up, push, and report before step 2 |
-| 2026-12-15 | — | Phone notifications for user decisions: `PushNotification` (Remote Control is on for the planner). Two tests were held back as "terminal is active", even with the screen locked; phone delivery is unproven. Fallback: ask in the planner session and wait; the user can answer from the Claude phone app over Remote Control |
+| 2026-12-15 | 26 | Report: fork `f853793`, notes `dbc0a1c`. Conditions/hit counts/logpoints decided in the wait loop; `??` fallback; disconnect hang fixed (`request_interrupt`). 111/111 unit tests. Editor test ~20 min (pid 2052): 13 scenarios pass; `step_over_skipped` shows the gap; **`mt_condition` failed 3/3** (stray `0x80000003` after clearing while running) and the editor died after the third detach (exit 0x3). Step drop on a skipped hit: unchanged from the old adapter (6/6), five fixes failed. Accepted by the planner |
+| 2026-12-15 | 26 | **Decision D1 (planner):** fix the stray break-ins before step 2: swallow only the adapter's own engine break-ins (DbgUiRemoteBreakin threads while an interrupt is outstanding), never a user int3 (`ensure()`/`check()`); detach drains outstanding break-ins (≈2 s cap); find the cause of the editor's exit 0x3. Plan to the planner first; 20 min test incl. `mt_condition` ×3 and a real int3 still stopping |
+| 2026-12-15 | 26 | **Decision D2 (planner):** the step dropped by a skipped hit is deferred as a known gap (no regression); revisit after step 2, whose run-to-return machinery it needs. Programmer to add it, and "an unevaluable condition stops", to `debugging-guide.md` |
+| 2026-12-15 | — | Phone notifications for user decisions: `PushNotification` (Remote Control is on for the planner). Two tests were held back as "terminal is active", even with the screen locked; phone delivery is unproven. Third push (report ping, sent while the user wasn't typing in the planner) reached the phone: confirmed working. Fallback: ask in the planner session and wait; the user can answer from the Claude phone app over Remote Control |
 
 ## Open issues
 

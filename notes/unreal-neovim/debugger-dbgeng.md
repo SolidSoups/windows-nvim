@@ -162,6 +162,12 @@ breakpoint in it, or a name looked up in it. LLDB opened all 1,000+ PDBs on atta
    - Watch / clipboard never run their text as an engine command; the error is the data model's message. A watch
      with no frameId is an error. Engine commands go in the Debug Console (repl).
    - `continue` ignores a thread id it can't select (it resumes all threads anyway). Pause/continue 20/20.
+10. **UTF-8 output** (2026-12-14, root cause 27; written on the work machine, not yet built or tested there):
+   - `debugger_session.cpp` `ansi_to_utf8`: engine output goes from the ANSI code page to UTF-8 before it becomes an
+     output event (pure-ASCII text passes through untouched).
+   - `dap_server.cpp` `frame_message` and `dap_trace_recorder.cpp`: `dump` with `error_handler_t::replace`, so any
+     other engine string that isn't UTF-8 (symbol names, command output) becomes U+FFFD instead of ending the adapter.
+   - Test `FrameMessage.ReplacesInvalidUtf8InsteadOfThrowing` in `tests/dap/dap_server_tests.cpp`.
 
 ## Neovim integration (2026-12-13)
 
@@ -275,6 +281,18 @@ picker; `:UnrealDetach` → editor running; quitting Neovim while running or sto
     - Suspects for the skip, untested: a stale breakpoint trap from the same family, and the condition being run
       (`dx`) and `g` issued **inside dbgeng's Breakpoint callback** (`try_auto_continue_conditional_breakpoint_hit`,
       `dap_server.cpp:481` → `auto_continue_after_hit`), before dbgeng has finished handling the hit.
+27. **A non-ASCII log line ended the adapter, and the editor crashed at the next breakpoint hit (2026-12-14, work
+    machine).** Breakpoint on the first line of `UDS_DamageWorldSubsystem::RequestDamage`, attach, PIE. The adapter
+    exited with `0xC0000409` (fail-fast) 33 s after starting, nothing in its stderr log. 20 s later the shot reached
+    the line: `Unhandled Exception: 0x80000003` there, and Neovim never got a stop (so no raise either). Timeline:
+    `nvim-data/dap.log` "Process exit … 3221226505" at 10:47:19.82; the editor logged
+    `Using Audio Hardware Device Højttalere (Realtek(R) Audio)` at 09:47:19.820 UTC, its first non-ASCII line since
+    the attach. Cause: Unreal sends every log line to an attached debugger; the adapter took engine output through
+    the narrow `IDebugOutputCallbacks::Output`, which gives ANSI-code-page text (`ø` = the lone byte `0xF8`), put it
+    in an output event, and `frame_message`'s `json::dump()` threw on the invalid UTF-8. That runs on
+    `io_stream_server::writer_loop`'s thread with no handler, so `std::terminate`. A dead adapter leaves its breakpoint
+    bytes in the editor (detach-on-exit keeps the editor alive but can't restore them), so any breakpoint hit after
+    that crashes it. Fixed in the fork (patch 10).
 
 Testing gotchas from this round:
 

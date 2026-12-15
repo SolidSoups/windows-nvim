@@ -210,7 +210,7 @@ breakpoint in it, or a name looked up in it. LLDB opened all 1,000+ PDBs on atta
      tests 119/119 (16 skipped); `i3test.py` 4 scenarios alive after detach. Editor (frames must advance, read from
      `GFrameCounter`): `mt_condition` 3/3 valid runs (a 4th ran while the editor was still loading, not counted),
      `log_then_break`, `pause_while_logging`, `detach_while_logging`, `multithread_log` pass. **No late hit happened in the editor.**
-   - Seen once in 74 `__debugbreak`s across the runs: the same one reported twice, 2 ms apart. A second continue clears it.
+   - Seen once in about 70 `__debugbreak`s across the runs: the same one reported twice, 2 ms apart. A second continue clears it.
 
 ### Root cause 26 work (2026-12-14/15): a skipped hit drops a step in progress
 
@@ -760,7 +760,7 @@ The user's target calls are `IsValid()`, `Num()`, `IsZero()` and `GetNumCrawlers
 
 ## Open issues
 
-- **An interrupt sometimes gets lost in dbgeng** (about 1 in 260 in `latehit.py`); cause unknown, recovered after 0.5 s by patch 14.
+- **An interrupt sometimes gets lost in dbgeng** (2 of 880 in the final `latehit.py` run); cause unknown, recovered after 0.5 s by patch 14.
 - **A failing logpoint expression costs about 2 s per hit** and nearly stops the editor (`{$TID}` on `SleepNoStats`: 4 lines and 0-1 frames in 8 s; without it 2263 lines, 24 frames).
 
 - Unprefixed globals only resolve in modules whose symbols are loaded (patch 8). Write `UnrealEditor_Core!GEngineIni`.

@@ -926,12 +926,15 @@ user; the rest the planner decides and logs here.
 **State.**
 
 - Finished and pushed: conditions (26), D1 (`89b76aa`), the call engine (step 2, `238cee1`, test hook only).
-- Steps 3+4 (v1, typed calls in logpoints): plan approved. Written and passing on the test program (103/103 values, 34 refusals, 74 call-free expressions unchanged). **Not tested in the editor, not released, not accepted.** The programmer's own section says where the code is parked.
-- Adapter exit seen once under 1200+ back-to-back breakpoint edits: cause unknown as of the planner's last report. The user doesn't want more time spent on it now.
+- Steps 3+4 (v1, typed calls in logpoints): plan approved. Written and passing on the test program (103/103 values, 34 refusals, 74 call-free expressions unchanged). One editor run on a Slate line passed (methods that read their object match the fields).
+  **Not released, not accepted.** Parked on fork branch `wip/logpoint-calls`, `6fc1e9a`; details in "v1: calls by name in logpoints". Unit tests haven't run since its last changes (crash log, interrupt delay).
+- Adapter exit under fast breakpoint edits: not from v1; the released build has it too (3 of 8 runs of 1500 edits a few ms apart), never seen in normal use. Located in dbgeng's `WaitForEvent` when an interrupt is sent as the wait starts (timing inferred, not proven). A likely fix is on the branch. No more time on it.
+- The installed adapter on the home PC is built from `unreal-fixes` `7633c79` (= `238cee1` code), without v1.
 
 **Next, in order.**
 
-1. Finish v1. The adapter exit goes to open issues unless it shows up in normal use. Then the editor test (30 min budget), `debugging-guide.md`, release, report.
+1. Finish v1: run the unit tests, then the editor test on the game module (`gamecode.py`, never run; 30 min budget), `debugging-guide.md`, release, report.
+   Decide first whether the interrupt delay ships with v1: in 3 of its 19 runs a logpoint set after the burst stayed silent for 8 s, unexplained. Check it at a normal editing pace.
    Acceptance on the real build: `{Request.Target.GetKind()}` prints None/Actor/Crawler; `{Request.Target.GetKind() != EDS_DamageTargetKind::None}` prints true/false; `{Request.Target.IsValid()}` prints the "is inlined here" message; one method that reads its object matches the field read directly.
 2. Step 5, field-reading rules: `TArray::Num()` and `IsValid(UObject*)` first. `FVector::IsZero()` has a callable copy and needs no rule.
 3. D2: finish a step after a skipped hit, reusing step 2's run-to-return machinery.

@@ -68,6 +68,7 @@ count. The count restarts when you set the breakpoint again or attach again.
 Use `{{` and `}}` for literal braces. Combine one with a hit count (`% 10`) to sample a hot line.
 `{expr}` and conditions read memory only: they cannot call functions, so `{Target.IsValid()}` prints
 `<error: ...>`. Read the fields the function would check instead (`{Target.Actor.DebugPtr}`).
+For a member of the current object write `{this->Member}`, not `{Member}`: the short form costs about 1 s per hit in the editor.
 
 A **condition that can't be evaluated stops**, as in Visual Studio: a typo, a function call, or a variable the
 compiler optimized out at that line (engine code is optimized; `TickType` reads at the top of

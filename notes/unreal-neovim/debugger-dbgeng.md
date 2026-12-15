@@ -945,7 +945,7 @@ one before. Ruled out as the cause of root cause 26: stepping a thread with a qu
 
 **Logpoint lines printed twice.** While another thread is stopped or stepped, the engine sometimes reports a thread's hit again before it has moved: 19 of 189
 lines in the adapter, 13 % of hits in the probe, with any step method. All 163 repeats seen with one thread had exactly the registers of the hit before;
-none of about 2000 other hits did. Processor time doesn't tell them apart.
+none of about 1800 other hits did. Processor time doesn't tell them apart.
 
 **Not chosen:**
 

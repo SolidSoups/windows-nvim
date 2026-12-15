@@ -83,6 +83,9 @@ casts. Function calls (`Actor->GetName()`) are untested; read fields or expand t
 module whose symbols aren't loaded needs the module name: `UnrealEditor_Core!GEngineIni`,
 `UnrealEditor_Engine!GWorld`.
 
+**Logpoint expressions must be valid.** One that prints `<error: ...>` takes about 2 seconds per hit, so on a busy line it
+nearly freezes the editor. Fix or remove it.
+
 **Pause** stops the editor on a thread Windows injects for the break, which has no source. Open the Threads panel
 and pick the game thread (its stack runs through `FEngineLoop::Tick`), then step or inspect from there.
 

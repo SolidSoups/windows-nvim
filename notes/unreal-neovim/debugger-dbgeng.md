@@ -190,6 +190,28 @@ breakpoint in it, or a name looked up in it. LLDB opened all 1,000+ PDBs on atta
      compares an enum with a number where `dx` doesn't (`TickType == 99` broke every hit, editor run 2).
    - `auto_continue_after_hit` removed (no callers).
 
+14. **Silent freeze after a swallowed int3, and lost interrupts** (2026-12-15, fixes patch 13):
+   - Cause: answering `GO_HANDLED` in the Exception callback doesn't overrule dbgeng's own filter for `0x80000003`
+     (`bpe`). The engine broke, `on_break_hit` had no reason to report, so the server marked the target stopped and
+     sent nothing. Applied to late hits and to engine break-ins we swallow.
+   - `leave_int3_to_the_callback()` runs `sxd bpe` after attach and launch, so only the callback decides. Probe: 0 stops
+     in 60 late hits, 19 of 25 without it. Real `__debugbreak` still stops (the callback answers BREAK).
+   - Even so, dbgeng can stop on a swallowed **break-in** while several interrupts are outstanding. `wait_for_event`
+     sees that (`stopped_on_swallowed_int3_`) and resumes with `GO_HANDLED`. During a step it's shown as a stop
+     instead, because resuming would lose the step (not seen in a test).
+   - **Lost interrupts**: now and then a `SetInterrupt` never becomes a break-in, and a breakpoint edit waited
+     forever. Cause unknown: not the start of `WaitForEvent` (probe, 180 of 180 arrived). `resend_lost_interrupt`
+     (watchdog thread) sends another after 500 ms; 2 of 2 lost ones recovered. Likely also the "~43 s rounds" of
+     `d1check.py`: two 20 s request timeouts plus the normal 3-4 s.
+   - After a `WaitForEvent` timeout (attach's 30 s wait, the detach drain) the status is set back to GO.
+   - Callers checked: main wait loop, attach, launch, dump, kernel (untouched, no swallowing there), detach drain.
+   - Tests: `tools/unreal/stray-int3/latehit.py` (still running, pause works, new breakpoint hits after every round),
+     final build: 179 rounds, 298 late hits, 51 extra break-ins continued, 35 real `__debugbreak`, all pass; unit
+     tests 119/119 (16 skipped); `i3test.py` 4 scenarios alive after detach. Editor (frames must advance, read from
+     `GFrameCounter`): `mt_condition` 3/3 valid runs (a 4th ran while the editor was still loading, not counted),
+     `log_then_break`, `pause_while_logging`, `detach_while_logging`, `multithread_log` pass. **No late hit happened in the editor.**
+   - Seen once in 74 `__debugbreak`s across the runs: the same one reported twice, 2 ms apart. A second continue clears it.
+
 ### Root cause 26 work (2026-12-14/15): a skipped hit drops a step in progress
 
 **Found, deterministic.** `fn.exe` (scratchpad `fn/stepcond.py`): stop on `Work(t);` (line 32), step over it, with a
@@ -603,7 +625,7 @@ and stuck adapter ended, a new editor started (pid 10784).
 | `edit_while_running` (8 edits, add/remove a 2nd logpoint, logpoint → breakpoint → logpoint) | pass; latest message logged (`v8`); converted bp stopped at 1631; edits ~4 s while the bad `{DeltaTime}` logpoint existed |
 | `pause_while_logging` (5 × pause/continue) | pass; 10 lines/1.5 s after each continue |
 | `condition_and_log` (logpoint + `TickType == 99` on 1640) | **fail, not from this change**: stopped on the first hit = the condition errored (VS rule: error breaks). Likely `dx` comparing the enum with a number. Old in-callback path, untested further |
-| `multithread_log` (`SleepNoStats`, many threads, pause ×2, remove while running) | pass; only 4 lines/8 s (line hit rarely); `{$TID}` isn't supported (`<error: $TID>`) |
+| `multithread_log` (`SleepNoStats`, many threads, pause ×2, remove while running) | pass; only 4 lines/8 s because the failing `{$TID}` takes ~2 s per hit (corrected 2026-12-15); `{$TID}` isn't supported (`<error: $TID>`) |
 | `detach_while_logging`, `log_hot` (92 lines/15 s), `log_then_break`, `step_out_near_log` | pass; rip = breakpoint address at every breakpoint stop |
 
 The ~4 s edits: each update waits behind the failing logpoint's 0.7 s evaluations; with only good logpoints edits
@@ -627,7 +649,7 @@ reports a stop and the wait loop just waits again. Shipped adapter `d934fc4`, `d
 hits, never without one. Pause is refused; **disconnect (Shift+F5) recovers it**. The D1 tests missed it because they
 checked "alive after detach", not "still running after the late hit"; the editor runs had no late hits. The drain's
 "stopped by a break" rounds were the same thing. Probe: returning `GO_HANDLED` alone = stopped 20 of 26 late hits;
-also calling `SetExecutionStatus(GO_HANDLED)` after `WaitForEvent` and waiting again = 0 of 32. Not fixed in the adapter yet.
+also calling `SetExecutionStatus(GO_HANDLED)` after `WaitForEvent` and waiting again = 0 of 32. **Fixed in the adapter by patch 14.**
 
 **`WaitForEvent` timeouts kill interrupts.** After one `S_FALSE`, dbgeng's status is BREAK although the target runs,
 and `SetInterrupt` never arrives again (8/8, retried 5 times each). `SetExecutionStatus(GO)` after every timeout cures
@@ -702,6 +724,10 @@ user; the rest the planner decides and logs here.
 | 2026-12-15 | — | User: stop for the day after the D1 test. Planner shuts the PC down once the programmer reports, everything is closed and the notes are pushed. Work resumes 2026-12-16 |
 | 2026-12-15 | 2 | Resumed the same evening (user). Call engine assigned: research and plan first, no adapter code before approval. Scope: run a function at an address with ≤4 args from a test hook; parsing is step 3, return types step 4. The plan must cover: pause/edit/detach during a call, full register restore, resuming off the breakpoint, suspend counts, the return breakpoint vs the D1 classifier, shadow stacks, exceptions, the final timeout, and which stops refuse a call. Expected test budget 30 min |
 | 2026-12-15 | — | **Decision (user):** function calls come first. Marking logpoint output in the adapter (replaces the `$LP$ ` prefix workaround) is a separate feature, scheduled after function calls are fully implemented and tested. Planner moved D2 behind step 5 for the same reason |
+| 2026-12-15 | 26 | **D1 reopened.** The programmer's probe found that a late hit continued in the callback still leaves the target stopped, with no stop reported (`d934fc4`: frozen 5/5 on the test program; disconnect recovers). The planner accepted D1 wrongly: its tests checked "alive after detach", not "still running after the late hit". Fix first, own commit, 20 min test with a "still running" check |
+| 2026-12-15 | 2 | Plan received (research and probe results: "Call engine research and probe", fork `fe34354`). **Approved by the planner:** trampoline page instead of a return breakpoint; `NtCreateThreadStateChange` freezing; full `ymm` context; thaw all threads at 100 ms, no Wait Chain Traversal; an expression whose call crashed is disabled until edited; survival of an adapter killed mid-call not required. Added: no plain breakpoint lost silently while threads are thawed, hand-over scenarios before any editor run, one callee that runs engine code |
+| 2026-12-15 | 2 | **Asked the user:** what to do when a call hasn't returned after 10 s. Planner recommends: print `<call failed: still running>`, leave it running, restore the thread when it returns, no force rewind |
+| 2026-12-15 | 2 | **Decision (user):** a call that hasn't returned is left running, no force rewind; the limit is **5 s**, not 10. Planner added: while it's still out, other hits of that expression skip the call at once instead of waiting 5 s each |
 
 ### Resume here (written 2026-12-15, before the end-of-day shutdown)
 
@@ -734,7 +760,8 @@ The user's target calls are `IsValid()`, `Num()`, `IsZero()` and `GetNumCrawlers
 
 ## Open issues
 
-- **Silent freeze after a late hit (patch 13, `d934fc4`, found 2026-12-15).** Removing or editing a breakpoint that several threads hit can leave the editor stopped while the debugger says it runs; pause is refused. Shift+F5 recovers it. Fix measured in the probe, not in the adapter: "Call engine research and probe".
+- **An interrupt sometimes gets lost in dbgeng** (about 1 in 260 in `latehit.py`); cause unknown, recovered after 0.5 s by patch 14.
+- **A failing logpoint expression costs about 2 s per hit** and nearly stops the editor (`{$TID}` on `SleepNoStats`: 4 lines and 0-1 frames in 8 s; without it 2263 lines, 24 frames).
 
 - Unprefixed globals only resolve in modules whose symbols are loaded (patch 8). Write `UnrealEditor_Core!GEngineIni`.
 - Hover of a word that isn't a variable takes ~1.5 s (search of loaded modules). A watch that fails in the data model

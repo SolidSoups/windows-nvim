@@ -211,6 +211,41 @@ breakpoint in it, or a name looked up in it. LLDB opened all 1,000+ PDBs on atta
      `GFrameCounter`): `mt_condition` 3/3 valid runs (a 4th ran while the editor was still loading, not counted),
      `log_then_break`, `pause_while_logging`, `detach_while_logging`, `multithread_log` pass. **No late hit happened in the editor.**
    - Seen once in about 70 `__debugbreak`s across the runs: the same one reported twice, 2 ms apart. A second continue clears it.
+15. (2026-12-15, fork `238cee1`) **Call engine** (step 2 of function calls). `debugger_session::call_function` runs a function on the thread
+   stopped at a breakpoint and puts the thread back. **No user syntax yet**: only a test hook, off unless the adapter is
+   started with `DAPDBGENG_TEST_CALLS` set (`{$call module!function returns i:1 d:2.5 f:0.25 p:module!variable}`).
+   - Code: `util/call_stub.h` (machine code), `debugger_session_calls.cpp` (engine), `dap_server_calls.cpp` (what a
+     logpoint prints). Design as in "Call engine research and probe". Calls in one message run after its other expressions.
+   - Limits are constants in `debugger_session_calls.cpp`: `kCallFreezeMs` 100 (other threads frozen), `kCallLimitMs` 5000
+     (total, freeze included), `kCallSliceMs` 50, `kMaxCallSlots` 8 calls out at once.
+   - Prints `<call failed: access violation>` (or `C++ exception`, `fast fail`, `__debugbreak, ensure or check`, `still running`,
+     `interrupted`), `<call disabled: crashed earlier>` until the breakpoint is edited or a new session starts,
+     `<call skipped: earlier call still running>`.
+   - A pause, breakpoint edit or disconnect ends the wait at once (`interrupted`); the call itself runs on and its thread is
+     restored in the Exception callback, without a stop. Same when another thread hits a **plain** breakpoint, a real
+     `__debugbreak` or a crash during a call: that stop is shown. Logpoints and conditions hit during a call are
+     **skipped**, counted in the adapter log only (`breakpoint hits skipped N`). So is any breakpoint inside the called function.
+   - The stack shows `[function call made by the debugger]` between the called function and the user's code.
+   - Refused, with a reason: dumps, remote and 32-bit targets, shadow stacks, no `NtCreateThreadStateChange` (before
+     Windows 11), more than 4 arguments, a thread not stopped at one of our breakpoints.
+   - Bugs found by the tests: dbgeng's `GetThreadContext` clears the floating-point flag in `ContextFlags` (float arguments
+     were lost); an interrupt sent while the engine's status is BREAK is lost (now sent after the resume); an engine interface
+     released after `dbgeng.dll` was unloaded (disconnect never answered); a pause during the one-time stub
+     registration turned calls off for the session; a Toolhelp thread snapshot took 35 ms per call (it walks every process; now
+     the engine's own list).
+   - Tests (`tools/unreal/call-engine-probe/calltest.py`, registers checked after every hit): values, crashes, 5 s limit, never
+     returning, pause, edit, detach, plain breakpoint and `__debugbreak` on another thread, speed. Stress, seeds 2 and 3 on the
+     final code: 334 pauses = 334 stops, 489 of 489 left-running calls restored, no corrupt register. 441 calls in 4 s.
+     Editor: `FMemory::Malloc` every frame (444 calls) and from many threads (1580 calls in 8 s), a `UE_LOG` call (48
+     logpoint lines = 48 lines in the editor's log), pause and detach in the middle of a 2 s game thread call;
+     `log_then_break`, `mt_condition`, `pause_while_logging` still pass. `latehit.py` passes (27 late hits).
+   - A left-running call's time stretches when other hits stop the target a lot (7 s sleep: back after 9.2 s).
+   - A thread restored by a left-running call stands on the breakpoint again, so its hit can be logged a second time.
+   - Not tested with the adapter: killing it during a call (the probe lost 2 of 8 targets, and 4 of 4 with the breakpoint
+     still armed); more than 8 calls out.
+   - Unit tests: 125 pass, 16 skipped. The 16 (`DebuggerSessionIntegration.*`, one `DapServerLive`) want the Windows SDK
+     debuggers' `dbgeng.dll`, not installed here, and the programs in `test-targets/`, which the `dap-dbgeng-tests` build target leaves out.
+     They pass (141 of 141) after a full build with `DAP_DBGENG_WINDBG_PATH=C:\Windows\System32\dbgeng.dll`. Run them that way from now on.
 
 ### Root cause 26 work (2026-12-14/15): a skipped hit drops a step in progress
 
@@ -487,7 +522,7 @@ Testing gotchas from this round:
   sending `continue` (cost me two false "no stop" runs on 2026-12-13). Fixed in the fork's copy.
 - In bash, start headless Neovim directly; `Start-Process -ArgumentList` splits `luafile <path>` into two args.
 
-## Function calls in conditions, logpoints and watches (2026-12-14, not supported yet)
+## Function calls in conditions, logpoints and watches (2026-12-14, engine built in patch 15, no user syntax yet)
 
 User request: conditions and logpoints that call functions (`IsValid()`, `GetName()`). Probed with a small program
 (scratchpad `fn/fn.cpp`: free function `Twice(int)`, members `IsAlive()`, `Scaled(int)`, virtual `GetName()`;
@@ -638,7 +673,7 @@ fixing (cache the failure per logpoint, or suppress engine output during logpoin
 User's calls to support: `IsValid()`, `Num()`, `IsZero()`, `GetNumCrawlers()`. Only the last is likely callable
 (game module, DebugGame unoptimized); the other three are `FORCEINLINE` and need step 5.
 
-### Call engine research and probe (step 2, 2026-12-15, no adapter code yet)
+### Call engine research and probe (step 2, 2026-12-15, built in patch 15)
 
 Throwaway debugger on raw dbgeng (System32) plus a target that checks every register after the breakpoint:
 fork `tools/unreal/call-engine-probe/` (`build.cmd`, then `bash run.sh <mode>`).
@@ -728,6 +763,8 @@ user; the rest the planner decides and logs here.
 | 2026-12-15 | 2 | Plan received (research and probe results: "Call engine research and probe", fork `fe34354`). **Approved by the planner:** trampoline page instead of a return breakpoint; `NtCreateThreadStateChange` freezing; full `ymm` context; thaw all threads at 100 ms, no Wait Chain Traversal; an expression whose call crashed is disabled until edited; survival of an adapter killed mid-call not required. Added: no plain breakpoint lost silently while threads are thawed, hand-over scenarios before any editor run, one callee that runs engine code |
 | 2026-12-15 | 2 | **Asked the user:** what to do when a call hasn't returned after 10 s. Planner recommends: print `<call failed: still running>`, leave it running, restore the thread when it returns, no force rewind |
 | 2026-12-15 | 2 | **Decision (user):** a call that hasn't returned is left running, no force rewind; the limit is **5 s**, not 10. Planner added: while it's still out, other hits of that expression skip the call at once instead of waiting 5 s each |
+| 2026-12-15 | 26 | **D1 fixed again** (fork `89b76aa`, notes `d49b41d`, patch 14): int3 filter off (`sxd bpe`), status reset after wait timeouts, lost `SetInterrupt` resent after 500 ms (cause unknown). ~22 min of tests. Test program: 179 rounds, 298 late hits, still running after each; 35/35 real `__debugbreak`s stopped. Editor: `mt_condition` 3/3 and four regression scenarios pass, but none of the faults occurred there. 119 unit tests pass, 16 skipped. Accepted by the planner |
+| 2026-12-15 | 3 | **Decision (planner):** a failing logpoint expression costs ~2 s per hit (old behavior). Step 3 must cache the failure per expression, since an uncallable function would hit it every time |
 
 ### Resume here (written 2026-12-15, before the end-of-day shutdown)
 
@@ -762,6 +799,8 @@ The user's target calls are `IsValid()`, `Num()`, `IsZero()` and `GetNumCrawlers
 
 - **An interrupt sometimes gets lost in dbgeng** (2 of 880 in the final `latehit.py` run); cause unknown, recovered after 0.5 s by patch 14.
 - **A failing logpoint expression costs about 2 s per hit** and nearly stops the editor (`{$TID}` on `SleepNoStats`: 4 lines and 0-1 frames in 8 s; without it 2263 lines, 24 frames).
+- **A `__debugbreak` is sometimes reported twice** (1 in ~70, 2 ms apart); a second continue clears it. No work planned.
+- **Killing the adapter during a function call can kill the target** (patch 15). Survival isn't promised.
 
 - Unprefixed globals only resolve in modules whose symbols are loaded (patch 8). Write `UnrealEditor_Core!GEngineIni`.
 - Hover of a word that isn't a variable takes ~1.5 s (search of loaded modules). A watch that fails in the data model

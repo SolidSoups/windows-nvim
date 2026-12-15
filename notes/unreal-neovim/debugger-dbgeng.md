@@ -736,6 +736,51 @@ Sources: learn.microsoft.com "Wait Chain Traversal", "GetThreadWaitChain", "Work
 "NtCreateThreadStateChange"; windows-internals.com "Thread and Process State Change"; UE 5.8 source
 `WindowsPlatformMutex.h`, `MicrosoftPlatformManualResetEvent.cpp`, `WindowsPlatformCrashContext.cpp`.
 
+### Finding and typing the function (steps 3 and 4: research 2026-12-15, plan not approved yet)
+
+Probes, fork `tools/unreal/symbol-probe/`: `sym.cpp` (functions by name), `mem.cpp` (class members, vtable slots, folded
+functions), `imp.cpp` (search across modules), `stepprobe.py` (calls and evaluator times in an editor).
+
+**The user's four calls** (DebugGame PDB of 2026-12-13, engine Development PDBs):
+
+| Call | Copy in the game module | Copy elsewhere | Call works |
+|---|---|---|---|
+| `ADS_CrawlerGroup::GetNumCrawlersAlive()` (the "GetNumCrawlers" the user meant; `uint8`) | yes, 8 bytes | - | yes, 122 of 122 returned 0. Called without an object: the function returns a constant and never reads `this` |
+| `IsZero()` on `FVector`, `FVector2D`, `FRotator` | no | yes, `UnrealEditor-Core.dll` | yes, `FVector`: zero vector true, one vector false, 122 of 122 each |
+| `Num()` on `TArray` | none for any element type | one, `TArray<FString>` in Core (4 modules searched) | no, needs step 5 |
+| `IsValid(UObject*)` | no | none in Core, CoreUObject, Engine or the 34 Unreal modules the game imports | no, needs step 5 |
+
+`TWeakObjectPtr<AActor>::IsValid` has no copy either, but its base's `FWeakObjectPtr::IsValid` does (CoreUObject). Game code being
+unoptimized doesn't help: `FORCEINLINE` is `__forceinline`, and `UE_FORCEINLINE_HINT` (used by `IsValid`, `IsZero`) and
+`UE_REWRITE` (`Num`) expand to it by default.
+
+**Symbols: DIA (`msdia140.dll`), not `dbghelp`.** DIA gives return and parameter types, `this` type with const, virtual or not, the
+vtable slot (on the class that first declares the function), base class offsets, and a class's declared members **even when they
+only exist inlined** (address 0). So "declared but inlined" and "no such function" can be told apart. `dbghelp` has no virtual
+flag or slot, and a name search took 150-3000 ms. DIA: opening a module 10-65 ms, exact name 0-60 ms the first time, about 0.1 ms after.
+
+- Other modules: the game DLL imports 34 Unreal modules. Opening all of them took 270-470 ms.
+- Multiple inheritance: `ACharacter` → `INavAgentInterface` at +1128, `GetNavAgentLocation` slot 24.
+- Folded functions: 0 of 67559 in the game module; 20 of 92936 in Core share an address (the largest group is two names for one function).
+- Overloads: `UObjectBaseUtility::GetName` has two, one returning `FString` by value.
+- A `bool` only sets the low byte of `rax` (the probe read `0x2B01` and `0x2B00`), so results must be cut to the type's size.
+
+**Evaluator cost at line 1631 in the editor** (watch path): a local 1-2 ms; a global with module name 25 ms; a templated global
+1.3 s; `$TID` 5.8 s; an unknown name **23 s**. Line 1640 (optimized, `this` gone): 7-15 s for each failed lookup. The earlier
+"2 s per failing hit" was for the logpoint path and one expression.
+
+**Live Coding** (UE 5.8 source, `LC_FunctionPatcher.cpp`; not tried live): it writes a jump to the new code at the start of the old
+function and/or in its link thunk, so a call to the old address reaches the newest version. Exception: functions too short to patch, for
+which Live Coding itself warns that changes won't be seen. A changed signature is a new function, and the old one stays as dead code.
+
+`msdia140.dll` comes with Visual Studio. Microsoft's 2015 and 2017 redistribution lists include it; the current license wasn't checked.
+
+Probe mistake worth remembering: `stepprobe.py` was killed by its time limit while the editor was stopped, which froze that editor (my own, ended by process id).
+Give scripts their own deadline that is shorter than the outer one.
+
+Sources: UE 5.8 `Platform.h`, `WindowsPlatform.h`, `Array.h`, `Object.h`, `Vector.h`, `LC_FunctionPatcher.cpp`; learn.microsoft.com "Debug
+Interface Access SDK", "Visual Studio 2015 Redistribution", "2017 redistribution vs".
+
 ## Function calls: process log
 
 Kept by the planner session (neovim-planner); the programmer session (neovim-programmer) writes code and tests.
@@ -765,6 +810,8 @@ user; the rest the planner decides and logs here.
 | 2026-12-15 | 2 | **Decision (user):** a call that hasn't returned is left running, no force rewind; the limit is **5 s**, not 10. Planner added: while it's still out, other hits of that expression skip the call at once instead of waiting 5 s each |
 | 2026-12-15 | 26 | **D1 fixed again** (fork `89b76aa`, notes `d49b41d`, patch 14): int3 filter off (`sxd bpe`), status reset after wait timeouts, lost `SetInterrupt` resent after 500 ms (cause unknown). ~22 min of tests. Test program: 179 rounds, 298 late hits, still running after each; 35/35 real `__debugbreak`s stopped. Editor: `mt_condition` 3/3 and four regression scenarios pass, but none of the faults occurred there. 119 unit tests pass, 16 skipped. Accepted by the planner |
 | 2026-12-15 | 3 | **Decision (planner):** a failing logpoint expression costs ~2 s per hit (old behavior). Step 3 must cache the failure per expression, since an uncallable function would hit it every time |
+| 2026-12-15 | 2 | **Done** (fork `238cee1`, notes `ea89f90`, patch 15), ~25 min of tests. Engine runs functions from a test hook (`DAPDBGENG_TEST_CALLS`). Test program: all scenarios pass, stress 334/334 pauses, 489/489 left-running calls restored, no corrupt registers. Editor: `FMemory::Malloc` and `UE_LOG` calls work, four regression scenarios pass. Skipped unit tests need SDK dbgeng; with System32's, 141/141. Accepted by the planner |
+| 2026-12-15 | 3+4 | **Decision (planner):** parsing and scalar results planned and built as one piece; a parsed call is useless without its result. Logpoints only. Research and plan assigned, incl. a table of which of the user's four calls have a callable copy in DarkSwarm. Must refuse: ambiguous functions, struct-by-value returns, null `this`. Test budget 30 min. Skipped hits during a call get a console notice, at most one per second |
 
 ### Resume here (written 2026-12-15, before the end-of-day shutdown)
 
@@ -798,7 +845,7 @@ The user's target calls are `IsValid()`, `Num()`, `IsZero()` and `GetNumCrawlers
 ## Open issues
 
 - **An interrupt sometimes gets lost in dbgeng** (2 of 880 in the final `latehit.py` run); cause unknown, recovered after 0.5 s by patch 14.
-- **A failing logpoint expression costs about 2 s per hit** and nearly stops the editor (`{$TID}` on `SleepNoStats`: 4 lines and 0-1 frames in 8 s; without it 2263 lines, 24 frames).
+- **A failing logpoint expression costs about 2 s per hit** (a misspelled name in a watch: 23 s) and nearly stops the editor (`{$TID}` on `SleepNoStats`: 4 lines and 0-1 frames in 8 s; without it 2263 lines, 24 frames).
 - **A `__debugbreak` is sometimes reported twice** (1 in ~70, 2 ms apart); a second continue clears it. No work planned.
 - **Killing the adapter during a function call can kill the target** (patch 15). Survival isn't promised.
 

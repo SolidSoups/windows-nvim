@@ -1713,6 +1713,21 @@ public:
 	static const {CLASS}* Get() { return GetDefault<{CLASS}>(); }
 ]],
 	},
+	library = {
+		-- functions in a Blueprint function library must be static: Blueprints call them without an instance
+		header = [[
+
+public:
+	UFUNCTION(BlueprintCallable, Category = "{NAME}")
+	static void ExampleFunction();
+]],
+		source = [[
+
+void {CLASS}::ExampleFunction()
+{
+}
+]],
+	},
 	statetree_task = {
 		-- a USTRUCT, not a UCLASS, so it replaces the whole header and source instead of filling {BODY}
 		header_file = [[
@@ -1780,6 +1795,7 @@ local class_parents = {
 	{ name = "UWorldSubsystem", include = "Subsystems/WorldSubsystem.h", kind = "subsystem" },
 	{ name = "UDeveloperSettings", include = "Engine/DeveloperSettings.h", kind = "settings" },
 	{ name = "FStateTreeTaskCommonBase", include = "StateTreeTaskBase.h", kind = "statetree_task" },
+	{ name = "UBlueprintFunctionLibrary", include = "Kismet/BlueprintFunctionLibrary.h", kind = "library" },
 }
 
 -- Unreal Header Tool rejects a header whose .generated.h isn't the last include
@@ -1844,7 +1860,8 @@ local function write_class(dir, module, parent, name)
 	refresh_generated_headers({ manual = true })
 end
 
-local parent_keys = "1234567890-="
+-- the number row runs out after 12 parents, so the 13th is b (Blueprint function library)
+local parent_keys = "1234567890-=b"
 
 -- same look as the build menu: a numbered float, picked with the number, or j/k and <CR>
 local function pick_parent(on_pick)

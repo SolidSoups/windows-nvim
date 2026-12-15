@@ -616,6 +616,69 @@ fixing (cache the failure per logpoint, or suppress engine output during logpoin
 User's calls to support: `IsValid()`, `Num()`, `IsZero()`, `GetNumCrawlers()`. Only the last is likely callable
 (game module, DebugGame unoptimized); the other three are `FORCEINLINE` and need step 5.
 
+### Call engine research and probe (step 2, 2026-12-15, no adapter code yet)
+
+Throwaway debugger on raw dbgeng (System32) plus a target that checks every register after the breakpoint:
+fork `tools/unreal/call-engine-probe/` (`build.cmd`, then `bash run.sh <mode>`).
+
+**D1 (patch 13) has a bug, found here: a late hit leaves the target silently stopped.** The Exception callback returns
+`GO_HANDLED`, but dbgeng's own exception filter for `0x80000003` still breaks, `WaitForEvent` returns `S_OK`, nobody
+reports a stop and the wait loop just waits again. Shipped adapter `d934fc4`, `d1check.py`: frozen after 5 of 5 late
+hits, never without one. Pause is refused; **disconnect (Shift+F5) recovers it**. The D1 tests missed it because they
+checked "alive after detach", not "still running after the late hit"; the editor runs had no late hits. The drain's
+"stopped by a break" rounds were the same thing. Probe: returning `GO_HANDLED` alone = stopped 20 of 26 late hits;
+also calling `SetExecutionStatus(GO_HANDLED)` after `WaitForEvent` and waiting again = 0 of 32. Not fixed in the adapter yet.
+
+**`WaitForEvent` timeouts kill interrupts.** After one `S_FALSE`, dbgeng's status is BREAK although the target runs,
+and `SetInterrupt` never arrives again (8/8, retried 5 times each). `SetExecutionStatus(GO)` after every timeout cures
+it (12/12). Explains the detach drain's "second break-in never arrived". The timeout also restarts with every
+event the callbacks continue: a 500 ms cap ran 2182 ms, one call 97 s. The deadline must be checked in callbacks too.
+
+| Question | Measured |
+|---|---|
+| All registers restored (15 integer, flags, 16 full `ymm`) and no second run of the breakpoint's instruction | 405 calls, 0 corrupt. Skipping the upper `ymm` halves: corrupt on the 3rd call |
+| Args int/double/pointer/float; results `rax`, `xmm0` | 40/40 |
+| Cost of a call | 0.7-0.8 ms |
+| C++ exception caught inside / uncaught | 40/40 result / 40/40 "threw", destructor ran, lock released |
+| Access violation, `__debugbreak` inside | 40/40 aborted and restored. Destructors do **not** run: a lock held there stays held (later call on another thread blocked 3 s) |
+| Breakpoint inside the callee | 40/40, skipped |
+| Lock held by a frozen thread (critical section, SRW lock) | 40/40 each after thawing at 100 ms (~half the calls needed it), avg 60-75 ms |
+| Call still running at the cap | left running, returned 1.7 s later, thread restored, other threads' hits normal meanwhile |
+| Detach with a call in flight | 4/4: thread finished the call and restored itself with no debugger |
+| Pause during a call | break-in after 2 ms; call finished later and was restored |
+| Rewinding a thread blocked in the kernel | **doesn't work**: 0 hits on it afterwards, it never came back |
+| Debugger killed mid-call, others frozen, no breakpoint armed | threads thawed by themselves, call restored itself (4/6; 2 died `0x80000003`, most likely queued late hits of the just-removed breakpoint, address not captured). With a breakpoint armed the target dies, the known kill problem |
+
+How it works (replaces "return breakpoint at the entry point" in the design above):
+
+- **Trampoline**: a page allocated in the target. The thread's rip goes to it; it `call`s the function itself, stores
+  `rax`/`xmm0`, then `if (PEB.BeingDebugged) int3`, then `NtContinue(saved context)`. The adapter catches the int3 and
+  restores; with no debugger the thread restores itself. No breakpoint at the entry point, no return address pushed by us.
+- Its unwind info is a `__try/__except(1)` (`__C_specific_handler`), registered by calling `RtlAddFunctionTable` through
+  the engine once. Nothing unwinds past it into the stopped frames.
+- **Freezing**: `NtCreateThreadStateChange` + `NtChangeThreadState(suspend)`: the suspend is undone when the handle
+  closes, also when the process holding it dies. Windows 11 only, undocumented. Suspend counts can't leak.
+- **Context**: dbgeng caches a stopped thread's registers; Windows' `GetThreadContext` is stale after a dbgeng write.
+  Integer part through `IDebugAdvanced`, `ymm` upper halves through Windows (`CONTEXT_XSTATE`). The copy in the target must keep
+  64-byte alignment or `NtContinue` fails with `0x80000002`.
+- First-chance exceptions on the calling thread: returning `GO_NOT_HANDLED` isn't enough for access violations and int3
+  (same filter problem as the late hit); pass them on with `SetExecutionStatus(GO_NOT_HANDLED)` after the wait.
+
+Shadow stacks: `UnrealEditor.exe`, `UnrealEditor-Win64-DebugGame.exe`, Core and Slate DLLs have no CETCOMPAT and no CFG
+(read from the PE headers), so they're off. The trampoline's own `call` is valid either way; the jump into it isn't.
+
+Wait Chain Traversal dropped: it lists ALPC, COM, critical sections, mutexes, SendMessage, process/thread waits. UE 5.8's
+`FCriticalSection` is a critical section, but its events use `WaitOnAddress`, which isn't listed. Thawing at 100 ms covers all.
+
+Also seen: with 3 threads on one line, dbgeng misses some hits with no calls at all (504 hits for 663 runs).
+
+Not explained: in one `d1check.py` run, rounds took ~43 s instead of 4 while the target ran; not seen again in 4 runs.
+
+Sources: learn.microsoft.com "Wait Chain Traversal", "GetThreadWaitChain", "Working with XState Context",
+"~f (Freeze Thread)", "~n (Suspend Thread)", "IDebugAdvanced::GetThreadContext"; ntdoc.m417z.com
+"NtCreateThreadStateChange"; windows-internals.com "Thread and Process State Change"; UE 5.8 source
+`WindowsPlatformMutex.h`, `MicrosoftPlatformManualResetEvent.cpp`, `WindowsPlatformCrashContext.cpp`.
+
 ## Function calls: process log
 
 Kept by the planner session (neovim-planner); the programmer session (neovim-programmer) writes code and tests.
@@ -638,6 +701,7 @@ user; the rest the planner decides and logs here.
 | 2026-12-15 | 26 | **D1 done** (fork `d934fc4`, notes `1963ec3`, patch 13). Pure classifier `util/stray_break.h`; simple break-in rule (no counting: no extra break-ins seen); detach drains with `g` + 200 ms waits, 2 s cap; a real int3 during the drain is continued (detaching at a stop killed `target_i3` 3/6; continuing: 9/9 alive). 119/119 unit tests. `target_i3` 9 runs: late hits continued, real `__debugbreak` always stops, alive after every detach. Editor: `mt_condition` 3/3 pass (was 3/3 fail + death), regression set pass. Caveat: no late hit occurred in the editor runs. Accepted by the planner; this row is uncommitted until the programmer's next commit |
 | 2026-12-15 | — | User: stop for the day after the D1 test. Planner shuts the PC down once the programmer reports, everything is closed and the notes are pushed. Work resumes 2026-12-16 |
 | 2026-12-15 | 2 | Resumed the same evening (user). Call engine assigned: research and plan first, no adapter code before approval. Scope: run a function at an address with ≤4 args from a test hook; parsing is step 3, return types step 4. The plan must cover: pause/edit/detach during a call, full register restore, resuming off the breakpoint, suspend counts, the return breakpoint vs the D1 classifier, shadow stacks, exceptions, the final timeout, and which stops refuse a call. Expected test budget 30 min |
+| 2026-12-15 | — | **Decision (user):** function calls come first. Marking logpoint output in the adapter (replaces the `$LP$ ` prefix workaround) is a separate feature, scheduled after function calls are fully implemented and tested. Planner moved D2 behind step 5 for the same reason |
 
 ### Resume here (written 2026-12-15, before the end-of-day shutdown)
 
@@ -661,12 +725,16 @@ user; the rest the planner decides and logs here.
 2. Step 2, the call engine (design: "Design for function calls in logpoints", step 2). Planner sends it to the programmer with a test budget of 25–30 min. It's the riskiest step: it freezes threads and runs code in the editor.
 3. Step 3, parse and resolve.
 4. Step 4, scalar return values.
-5. D2: finish a step after a skip, reusing step 2's run-to-return machinery.
-6. Step 5, field-reading rewrites for `IsValid()`, `Num()`, `IsZero()`.
+5. Step 5, field-reading rewrites for `IsValid()`, `Num()`, `IsZero()`.
+6. D2: finish a step after a skip, reusing step 2's run-to-return machinery.
+7. Logpoint output marked by the adapter: file and line on the DAP output event, so the Logpoints tab in `dap.lua`
+   can drop its `$LP$ ` prefix and its message matching. Only after function calls are fully built and tested.
 
 The user's target calls are `IsValid()`, `Num()`, `IsZero()` and `GetNumCrawlers()`.
 
 ## Open issues
+
+- **Silent freeze after a late hit (patch 13, `d934fc4`, found 2026-12-15).** Removing or editing a breakpoint that several threads hit can leave the editor stopped while the debugger says it runs; pause is refused. Shift+F5 recovers it. Fix measured in the probe, not in the adapter: "Call engine research and probe".
 
 - Unprefixed globals only resolve in modules whose symbols are loaded (patch 8). Write `UnrealEditor_Core!GEngineIni`.
 - Hover of a word that isn't a variable takes ~1.5 s (search of loaded modules). A watch that fails in the data model

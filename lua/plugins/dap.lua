@@ -317,6 +317,17 @@ local function logpoints_buffer()
     return buf
 end
 
+-- every kind at once: plain, conditional, hit-count and logpoints, in every buffer. During a session nvim-dap also
+-- sends the empty lists to the adapter, so the editor drops them too
+local function clear_breakpoints()
+    local count = 0
+    for _, bps in pairs(require("dap.breakpoints").get()) do
+        count = count + #bps
+    end
+    require("dap").clear_breakpoints()
+    vim.notify(count == 1 and "Cleared 1 breakpoint" or ("Cleared " .. count .. " breakpoints"))
+end
+
 -- dap.pause() with no thread opens a picker of every editor thread (~90). The adapter breaks in all threads
 -- whichever id it gets, so pass any known one
 local function pause()
@@ -362,6 +373,7 @@ return {
             { "<leader>do", function() require("dap").step_out() end, desc = "Debug: step out" },
             { "<leader>dH", hit_count_breakpoint, desc = "Debug: hit-count breakpoint" },
             { "<leader>dl", logpoint, desc = "Debug: logpoint" },
+            { "<leader>dx", clear_breakpoints, desc = "Debug: clear all breakpoints and logpoints" },
             { "<F6>", pause, desc = "Debug: pause" },
             { "<leader>dp", pause, desc = "Debug: pause" },
             { "<leader>dh", hover, desc = "Debug: value under cursor" },

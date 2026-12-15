@@ -42,7 +42,8 @@ return {
                 disabled_filetypes = {
                     statusline = {},
                     -- dap-view draws its tabs in the winbar; lualine's would hide them
-                    winbar = { 'unrealbuild', 'dap-view', 'dap-view-term', 'dap-repl' },
+                    -- dap-logpoints is the Logpoints tab from dap.lua
+                    winbar = { 'unrealbuild', 'dap-view', 'dap-view-term', 'dap-repl', 'dap-logpoints' },
                 },
                 ignore_focus = {},
                 always_divide_middle = true,

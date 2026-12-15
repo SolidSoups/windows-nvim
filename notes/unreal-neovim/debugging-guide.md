@@ -29,6 +29,7 @@ and root causes are in `debugger-dbgeng.md`.
 | `Shift+F9` | `<leader>dB` | Conditional breakpoint (prompts for a C++ condition) |
 | | `<leader>dH` | Hit-count breakpoint (prompts: `20`, `>= 20`, `% 10`, …) |
 | | `<leader>dl` | Logpoint (prompts for a message; `{expr}` prints a value) |
+| | `<leader>dx` | Clear every breakpoint, conditional, hit-count and logpoint |
 | `F10` | `<leader>dn` | Step over |
 | `F11` | `<leader>di` | Step into (Windows Terminal no longer takes F11 for fullscreen; `Alt+Enter` still does) |
 | `Shift+F11` | `<leader>do` | Step out |

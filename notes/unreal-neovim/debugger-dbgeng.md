@@ -263,6 +263,61 @@ Unreal's crash handler then exited with code 3. This is the late-hit family, not
 in the scenario logs come from many threads, the GameThread (`1634`) included, so most are late hits too (the logs
 have no addresses to split them).
 
+**Stray int3 classification, step 1 (2026-12-15, logging only, `target_i3.exe` = target_mt plus a worker that runs
+`__debugbreak()` when `debugbreak.flag` appears; scratchpad `i3/i3test.py`).** The adapter logs one line per
+first-chance `0x80000003` that dbgeng sends to the Exception callback (live breakpoints come as Breakpoint events):
+`int3 <kind> tid at rip± byte live adapter_bp ret stop_wanted interrupts_sent -> stop|continue`.
+
+| Kind (`util/stray_break.h`) | Seen in 6 runs | RIP vs address | How it's recognized |
+|---|---|---|---|
+| late-hit | 7 (only in runs that cleared a logpoint while 4 threads hit it) | +0 | address in the adapter's set of breakpoint addresses, not live, byte is the original (`0x48`) |
+| engine-break-in | 1 per attach (`interrupts_sent=0`), 1 per pause/update (`stop_wanted=true`) | +0 | at `ntdll!DbgBreakPoint`, return address `ntdll!DbgUiRemoteBreakin` |
+| user-int3 | 1 per `__debugbreak` | +0 | anything else; stopped at `BreakWorker` line 55, Continue printed `AFTER_DEBUGBREAK` |
+
+- RIP equals the int3 address for all three, so continuing a late hit as handled reruns the original instruction. No
+  RIP rewind needed.
+- No *extra* engine break-ins showed up on target_i3: every one had a pause/update waiting, except the attach's own.
+  The attach break-in arrives before anything is "waiting", so `stop_wanted_` must start true and clear on the
+  first reported stop, or the swallow rule eats "Paused after attach".
+- Break-in rule chosen: the planner's simple rule (swallow a `DbgUiRemoteBreakin` break-in only while no stop is
+  wanted), not interrupt counting. Counting isn't needed: no extras were seen, and the simple rule has no state
+  to drift.
+
+13. **Stray int3 handling and detach drain** (2026-12-15, D1, patch 13):
+   - `util/stray_break.h`: pure `classify_int3` / `should_swallow_int3` (8 unit tests). Late hit → continue handled.
+     Engine break-in → continue only when no stop is wanted. User int3 and live breakpoints → stop.
+   - `debugger_session::handle_stray_int3` (Exception callback, user mode, first-chance `0x80000003`) gathers the
+     facts and logs the `int3 …` line, always at info level. The set of breakpoint addresses fills from
+     `get_breakpoint_states`, the Breakpoint callback, and before every `bc`.
+   - `stop_wanted_` (dap_server): set when `request_interrupt` really sends `SetInterrupt`, cleared on any reported
+     stop. The first engine break-in of a session (the attach's) always stops. Setting `stop_wanted_` at wiring
+     time was tried first: something reported a stop before the attach break-in, cleared it, and the attach never
+     stopped (adapter hung, harness timed out).
+   - `drain_late_hits_before_detach` (`debugger_session_command.cpp`), after `bc *`: `g` +
+     `WaitForEvent(200 ms)` until a quiet 200 ms (2 s cap). Every stop during the drain is logged and continued.
+     Then `DetachProcesses` on the running target. Versions tried on target_i3:
+
+     | Drain version | target_i3 alive after detach |
+     |---|---|
+     | `g` 200 ms, then a second `SetInterrupt` to detach stopped | 7/7, but the break-in never arrived ("gave up after 2 s", +2 s per detach) |
+     | `g` 200 ms, detach at any stop | **3/6 dead `0x80000003`**: a real `__debugbreak` firing at detach, or the disconnect's own break-in, stopped the drain and was left pending |
+     | `g` 200 ms, continue every stop until quiet (kept) | **9/9 alive**, incl. 3 with a `__debugbreak` firing during detach (`AFTER_DEBUGBREAK` printed) |
+
+   - Decision (planner left it to me): a real user int3 during the drain is continued, not detached at, because
+     detaching at it killed the target. The `detach drain:` log line records it.
+
+**D1 tests (2026-12-15):**
+- Unit tests 119/119.
+- target_i3, 9 runs of the kept build: late hits continued 9×, user `__debugbreak` stopped every time (`BreakWorker`
+  line 55) and Continue worked, pause overlapping the int3 → the int3 stop (once the pause request itself failed,
+  as the target was already stopped), no CORRUPT, alive 10 s after every detach.
+- Editor (pid 8644, DebugGame), 10 s check after each detach: mt_condition 3/3 PASS (last with a 15 s check), no
+  stray stops (was 3/3 FAIL + an editor death). cond_true_rip, cond_false_run, hit_count, log_then_break,
+  detach_while_logging, multithread_log, pause_while_logging all PASS, editor responding after every detach.
+- The editor runs logged no late hits (only wanted engine break-ins, 1 per attach/pause/update). So the editor proves
+  survival and no regression; the late-hit path itself is proven on target_i3.
+- Cost: each detach that had breakpoints takes ≥ 200 ms more.
+
 **Open, for the planner:** stray engine break-ins after a breakpoint update with many threads hitting a conditional
 breakpoint, which can kill the editor after detach. Candidate fix: count interrupts the adapter sent; an
 `0x80000003` in `ntdll!DbgBreakPoint` on a break-in thread with no interrupt outstanding is continued silently
@@ -577,7 +632,37 @@ user; the rest the planner decides and logs here.
 | 2026-12-15 | 26 | Report: fork `f853793`, notes `dbc0a1c`. Conditions/hit counts/logpoints decided in the wait loop; `??` fallback; disconnect hang fixed (`request_interrupt`). 111/111 unit tests. Editor test ~20 min (pid 2052): 13 scenarios pass; `step_over_skipped` shows the gap; **`mt_condition` failed 3/3** (stray `0x80000003` after clearing while running) and the editor died after the third detach (exit 0x3). Step drop on a skipped hit: unchanged from the old adapter (6/6), five fixes failed. Accepted by the planner |
 | 2026-12-15 | 26 | **Decision D1 (planner):** fix the stray break-ins before step 2: swallow only the adapter's own engine break-ins (DbgUiRemoteBreakin threads while an interrupt is outstanding), never a user int3 (`ensure()`/`check()`); detach drains outstanding break-ins (≈2 s cap); find the cause of the editor's exit 0x3. Plan to the planner first; 20 min test incl. `mt_condition` ×3 and a real int3 still stopping |
 | 2026-12-15 | 26 | **Decision D2 (planner):** the step dropped by a skipped hit is deferred as a known gap (no regression); revisit after step 2, whose run-to-return machinery it needs. Programmer to add it, and "an unevaluable condition stops", to `debugging-guide.md` |
+| 2026-12-15 | 26 | D1 plan from the programmer. Editor death cause (minidump `UECC-…AFB845F1…`): unhandled `0x80000003` on `FAsyncWriter_DarkSwarm` at `SleepNoStats+0`, original byte back: a **late hit on the adapter's own removed breakpoint**, delivered after detach. Plan: (1) log every `0x80000003` (address, thread, start address, rip, current/removed bp, outstanding interrupts) and classify; (2) continue late hits on removed breakpoints handled (rewind rip if needed); (3) swallow only extra engine break-ins; (4) detach drains pending events, 2 s cap. Tests 20 min |
+| 2026-12-15 | 26 | **Approved by the planner** with: classification log kept permanently; current-breakpoint check before the removed-set check; decision logic unit-tested as a pure function; simpler break-in rule allowed if counting is fragile; a real user int3 during the drain is the programmer's call, editor survival first; extra test (pause while a `__debugbreak` is due); 15 s post-detach health check on the final `mt_condition` run |
 | 2026-12-15 | — | Phone notifications for user decisions: `PushNotification` (Remote Control is on for the planner). Two tests were held back as "terminal is active", even with the screen locked; phone delivery is unproven. Third push (report ping, sent while the user wasn't typing in the planner) reached the phone: confirmed working. Fallback: ask in the planner session and wait; the user can answer from the Claude phone app over Remote Control |
+| 2026-12-15 | — | User: stop for the day after the D1 test. Planner shuts the PC down once the programmer reports, everything is closed and the notes are pushed. Work resumes 2026-12-16 |
+
+### Resume here (written 2026-12-15, before the end-of-day shutdown)
+
+**How the work is organised.** Two Claude Desktop sessions, both in `~/AppData/Local/nvim`:
+
+- **neovim-planner** plans, evaluates and decides. It doesn't edit code or commit. It keeps this log and sends the user phone pushes for reports and decisions.
+- **neovim-programmer** writes code, runs tests, records findings in these notes, and commits/pushes both repos (fork `unreal-fixes` → remote `mine`; config `main`).
+- Every decision goes from the programmer to the planner. The planner decides the small ones and asks the user about the important ones (with a push).
+- Each step runs: research (sources recorded) → plan sent to the planner → approve/adjust → implement (unit tests pass) → 20–30 min test budget set by the planner → report → results in these notes → no test editor or adapter left running.
+- Tests run like the user works: breakpoints, steps, Step Out, edits while running, pause, several threads, detach. Python harness `tools/unreal/edtest.py`: one adapter per scenario, every DAP message logged, the run stops if the editor freezes.
+
+**State at shutdown.**
+
+- Root cause 26 / conditions: done (fork `f853793`).
+- D1 (late hits on removed breakpoints and extra engine break-ins, which caused the stray stops and the editor death): plan approved, implemented and under its 20-min test at the time of writing. Its report gets its own row above. If that row is missing, the test didn't finish: start tomorrow by asking the programmer for the D1 state.
+- D2 (step dropped by a skipped hit): deferred until after step 2.
+
+**Next, in order.**
+
+1. If D1 failed, redo it.
+2. Step 2, the call engine (design: "Design for function calls in logpoints", step 2). Planner sends it to the programmer with a test budget of 25–30 min. It's the riskiest step: it freezes threads and runs code in the editor.
+3. Step 3, parse and resolve.
+4. Step 4, scalar return values.
+5. D2: finish a step after a skip, reusing step 2's run-to-return machinery.
+6. Step 5, field-reading rewrites for `IsValid()`, `Num()`, `IsZero()`.
+
+The user's target calls are `IsValid()`, `Num()`, `IsZero()` and `GetNumCrawlers()`.
 
 ## Open issues
 

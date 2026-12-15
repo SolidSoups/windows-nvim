@@ -793,8 +793,8 @@ it was never tried. The user decided that inlining stays on.
 
 ### v1: calls by name in logpoints (steps 3 and 4, 2026-12-15/16, patch 16)
 
-**Where.** Fork branch `unreal-fixes`, patch 16. `msdia140.dll` must lie next to the exe; the build copies it there. The old branch
-`wip/logpoint-calls` is replaced by this and also holds the dropped interrupt delay: don't build from it.
+**Where.** Fork branch `unreal-fixes`, patch 16. `msdia140.dll` must lie next to the exe; the build copies it there. **The old branch
+`wip/logpoint-calls` is OBSOLETE** (kept, not deleted): this replaces it, and it still holds the dropped interrupt delay. Don't build from it.
 
 **What it does.** `{Request.Target.GetKind()}`, `{ptr->Method(1)}`, `{Func(x)}`, `{Class::Static(x)}`, chains, a leading `!`, and one
 comparison with a plain value, `Enum::Value` included. Logpoints only. Enums print as plain ones do: `Crawler (0x2)`. Floats don't: a
@@ -888,8 +888,71 @@ same build, `dump_where.py` reads the address from a dump.
 **Reproduce.** `tools/unreal/call-engine-probe/`: `build.cmd`, then `python -I -X utf8 edits.py x 14` (`DAPDBGENG` picks another adapter).
 
 **A step that never finishes** showed up in the same test on both builds. How often:
-2 of about 190 steps on the released code without calls, **7 of 43 with a call in every logpoint** (2 runs). Why calls make it worse wasn't looked into. It is the known gap (a logpoint hit on another
+2 of about 190 steps on the released code without calls, 7 of 43 with a call in every logpoint. That looked as if calls made it worse; they don't (see "Steps lost to silent hits"). It is the known gap (a logpoint hit on another
 thread swallows the step, D2), it only happened with a logpoint set, and a pause gets the target back.
+
+### Steps lost to silent hits (D2 research, 2026-12-16, plan sent, no adapter code yet)
+
+Scripts: fork `tools/unreal/steps/`. A "silent hit" is a breakpoint hit that doesn't stop: a logpoint, a false condition, an unmet hit count.
+
+**Measured through the adapter** (`steps.py`, 100 steps per case, 0.1-0.4 s between steps). The stepped call takes 10 ms, one other thread hits its
+line every 16 ms. Steps lost:
+
+| On the line that is hit | Step over, other thread | Step over, inside the call | Step out, other thread | Step out, inside | Step in, other thread |
+|---|---|---|---|---|---|
+| nothing | 0 | - | 0 | - | 0 |
+| logpoint | 87 | **100** | 76 | **100** | 26 |
+| logpoint with a call | 80 | **100** | 80 | **100** | 19 |
+| false condition | 89 | **100** | 79 | **100** | 14 |
+
+- Other thread only every 200 ms: 17 (logpoint), 13 (call). Stepping over a call that takes no time: 32, 33. Step in with 4 threads every 2 ms: 67, 64, 69.
+- **Calls don't make it worse.** Each silent hit during a step loses it, whatever is on the line; what counts is whether a hit falls into the step.
+  The 7 of 43 in `human.py` came from its mix of actions and from counting differently than the run it was compared with.
+- Step over right after a pause (on the thread Windows injects): 0 lost at frame rate, 3 of 100 with 4 hot threads, with and without a call.
+
+**Why.** The engine forgets its step whenever it breaks, and a silent hit is a real break. The adapter then resumes with `g`. Two side effects:
+
+- The engine's own hidden breakpoint for the step can be hit after it was removed. It arrives as a stray int3 ("Break instruction exception", the
+  step "completes" in the middle of the line; 8 of about 700).
+- If another thread's event comes first, the engine may report the breakpoint the step started from a second time, before the thread has moved.
+
+**What works: finish the step ourselves** (`stepprobe.cpp`, straight on dbgeng). The engine's own step is used as today. Only when a silent hit breaks in:
+
+1. Remember at the start of the step: thread, kind, line, and which frame. A frame is identified by the stack pointer its caller has after the return,
+   which is the same for the whole life of the frame and different for every level of a recursion.
+2. At the silent hit, walk the stepping thread's stack and find that frame. Put a one-shot breakpoint, for that thread only, where the step can be
+   picked up: at the return address into that frame if the thread is deeper, else at the thread's current instruction. Then `g` as today.
+3. When it hits with a stack pointer at or above the frame's: if the line is done, report the step. Otherwise issue the same step command again.
+   A lower stack pointer is an inner level of a recursion: go on. Step out ends at its return address. Step in ends if it was caught at a function's start.
+
+Further silent hits in between need nothing, the breakpoint stays where it is.
+
+| 100-150 steps per case | Today (`g`) | Switch back and step again | Finish it ourselves |
+|---|---|---|---|
+| over, other thread | 70 lost | 8 lost, **40 in the wrong place** | 0 lost |
+| over / out, inside the call | 100 / 100 lost | - | 0 / 0 |
+| out, other thread | 56 lost | - | 0 |
+| in, other thread | 21 lost | - | 0 |
+| over a recursive call, skipped hits on the inner levels | 100 lost | - | 0; 320 hits of inner levels passed correctly |
+| the same with 4 threads every 2 ms | - | - | 0 of 900 |
+
+All 1950 steps of the last version ended at the right line, thread and frame, with no corrupt register. Slowest step 70 ms (the call itself: 10-25 ms).
+
+**Trap: a queued int3.** When one thread's hit stops the target, another thread may already have run into an int3 whose event is still waiting. Its
+instruction pointer then reads **one past** the int3, in the middle of an instruction. A breakpoint placed there corrupts the thread: the first versions of
+the probe ended the target with CORRUPT in most runs. Check that the address starts an instruction (disassemble from the function's start); if not, use the
+one before. Ruled out as the cause of root cause 26: stepping a thread with a queued int3, as from the Threads panel, 58 times, no corruption.
+
+**Logpoint lines printed twice.** While another thread is stopped or stepped, the engine sometimes reports a thread's hit again before it has moved: 19 of 189
+lines in the adapter, 13 % of hits in the probe, with any step method. All 163 repeats seen with one thread had exactly the registers of the hit before;
+none of about 2000 other hits did. Processor time doesn't tell them apart.
+
+**Not chosen:**
+
+- Run the stepping thread alone: hits inside the stepped call still lose the step (100 of 100), and a call that waits for another thread would hang.
+- Hold back other threads' logpoints: same gap, and a true condition on another thread would be missed.
+
+**Known limits of the chosen way:** an exception that unwinds past the frame, or a thread that ends, leaves the step unfinished: the target runs on, as today.
 
 ## Function calls: process log
 
@@ -928,8 +991,10 @@ user; the rest the planner decides and logs here.
 | 2026-12-15 | 3+4 | v1 works on the test program (103/103 values, 34 refusals, 74 call-free expressions unchanged). The adapter exited once under 1200+ back-to-back edits. **User asked for a time cap;** planner set 30 min, then record it as an open issue with crash capture and move on to the editor test |
 | 2026-12-15 | — | **User: stop the adapter-exit hunt and pause all work.** v1 isn't accepted: editor test, guide and release are still to do. Programmer records its state and parks unfinished code on a separate branch |
 | 2026-12-15 | 3+4 | **User: pause cancelled, continue. Stress tests matter, at a pace a person can reach.** Planner's scale: edits 0.3-2 s apart for 5 min, plus clear-all bursts over 10 and 20 files (one `setBreakpoints` per file, from one keypress); after each, a logpoint must print within 2 s. Interrupt delay ships as its own commit if it passes; then v1's game-module test, guide, release |
+| 2026-12-16 | 3+4 | **v1 done and accepted by the planner** (fork `d100ff5`, notes `86a4618`, patch 16; installed on the home PC). Editor: `GetKind()` None and Crawler, the `!= None` comparison, the inlined message and `CountOccupied()` all correct; 148/148 unit tests; call-free expressions unchanged. Pace tests pass. Interrupt delay **not shipped**: it froze the target twice, once at a person's pace. Left for the user: the real line `DS_DamageWorldSubsystem.cpp:157` in play; the build on the second PC |
+| 2026-12-16 | D2 | **Decision (planner):** lost steps (D2) before step 5. With a call in a busy logpoint 7 of 43 steps were lost, against about 2 of 190 without, so calls worsen it. Research and plan assigned, 60 min cap. The user was told and can swap the order |
 
-### Resume here (written 2026-12-15, work paused by the user)
+### Resume here
 
 **How the work is organised.** Two Claude Desktop sessions, both in `~/AppData/Local/nvim`:
 
@@ -940,22 +1005,17 @@ user; the rest the planner decides and logs here.
 - Docs are written before any pause, without the user asking.
 - Tests stay at a scale the user could reach in a working day (user, 2026-12-15: tens of thousands of breakpoint edits is unrealistic). A fault seen only far beyond that is noted as an open issue, not chased.
 
-**State.**
+**State (2026-12-16).**
 
-- Finished and pushed: conditions (26), D1 (`89b76aa`), the call engine (step 2, `238cee1`, test hook only).
-- Steps 3+4 (v1, typed calls in logpoints): plan approved. Written and passing on the test program (103/103 values, 34 refusals, 74 call-free expressions unchanged). One editor run on a Slate line passed (methods that read their object match the fields).
-  **Not released, not accepted.** Parked on fork branch `wip/logpoint-calls`, `6fc1e9a`; details in "v1: calls by name in logpoints". Unit tests haven't run since its last changes (crash log, interrupt delay).
-- Adapter exit under fast breakpoint edits: not from v1; the released build has it too (3 of 8 runs of 1500 edits a few ms apart), never seen in normal use. Located in dbgeng's `WaitForEvent` when an interrupt is sent as the wait starts (timing inferred, not proven). A likely fix is on the branch. No more time on it.
-- The installed adapter on the home PC is built from `unreal-fixes` `7633c79` (= `238cee1` code), without v1.
+- Finished, pushed and installed: conditions (26), D1 (`89b76aa`), the call engine (`238cee1`), calls by name in logpoints (v1, `d100ff5`).
+- Adapter crash under edits a few ms apart: open issue, not seen at a person's pace. A crash log and dump are written if it happens.
+- Branch `wip/logpoint-calls` is obsolete; it holds the dropped interrupt delay.
 
 **Next, in order.**
 
-1. Finish v1: run the unit tests, then the editor test on the game module (`gamecode.py`, never run; 30 min budget), `debugging-guide.md`, release, report.
-   Decide first whether the interrupt delay ships with v1: in 3 of its 19 runs a logpoint set after the burst stayed silent for 8 s, unexplained. Check it at a normal editing pace.
-   Acceptance on the real build: `{Request.Target.GetKind()}` prints None/Actor/Crawler; `{Request.Target.GetKind() != EDS_DamageTargetKind::None}` prints true/false; `{Request.Target.IsValid()}` prints the "is inlined here" message; one method that reads its object matches the field read directly.
-2. Step 5, field-reading rules: `TArray::Num()` and `IsValid(UObject*)` first. `FVector::IsZero()` has a callable copy and needs no rule.
-3. D2: finish a step after a skipped hit, reusing step 2's run-to-return machinery.
-4. Logpoint output marked by the adapter: file and line on the DAP output event, so the Logpoints tab in `dap.lua`
+1. D2: steps lost when a logpoint or false condition is hit during the step. Research and plan first.
+2. Step 5, field-reading rules: `TArray::Num()` and `IsValid(UObject*)` first.
+3. Logpoint output marked by the adapter: file and line on the DAP output event, so the Logpoints tab in `dap.lua`
    can drop its `$LP$ ` prefix and its message matching.
 
 **User decisions that still hold.** Function calls come before everything else. A call is given 5 s, then left running, no force rewind. Inlining stays on in their builds: no `bUseInlining=false`, no `inline_depth` pragma.
@@ -966,7 +1026,10 @@ user; the rest the planner decides and logs here.
   target dies with it. Not seen at a person's pace. See "The adapter crash under fast breakpoint edits".
 - **`{Member}` without `this->` costs about 1 s per hit in the editor.** Write `{this->Member}`.
 - **An interrupt sometimes gets lost in dbgeng** (2 of 880 in the final `latehit.py` run); cause unknown, recovered after 0.5 s by patch 14.
-- **Stepping while a busy logpoint is set loses steps**, more often when the logpoint calls a function (7 of 43). Known gap, D2.
+- **Any hit that doesn't stop, during a step, loses the step** (logpoint, false condition, unmet hit count). D2, plan below in "Steps lost to silent hits".
+- **A logpoint line is printed twice now and then** when another thread is stopped or stepped at the same time (19 of 189 lines while stepping); a hit
+  count counts it twice too, presumably. Same section.
+- **Step out reports "breakpoint" as its reason**, not "step": `gu` ends on an engine breakpoint that our callback takes for a user's. Cosmetic.
 - **A failing expression in a condition or watch is slow** (a misspelled name in a watch: 23 s); in logpoints it costs that once since patch 16. Before: and nearly stops the editor (`{$TID}` on `SleepNoStats`: 4 lines and 0-1 frames in 8 s; without it 2263 lines, 24 frames).
 - **A `__debugbreak` is sometimes reported twice** (1 in ~70, 2 ms apart); a second continue clears it. No work planned.
 - **Killing the adapter during a function call can kill the target** (patch 15). Survival isn't promised.

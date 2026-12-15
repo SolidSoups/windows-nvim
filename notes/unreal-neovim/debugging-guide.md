@@ -102,7 +102,7 @@ Locals at that stop.
 
 **Known gap:** stepping over (or out of) a call whose body hits a breakpoint with a false condition, a logpoint or an
 unmet hit count does not finish the step: the editor runs on to the next stop. Disable those breakpoints while you
-step through that code. A busy logpoint on another thread does the same, more often if it calls a function. Pause gets you back.
+step through that code. A busy logpoint on another thread does the same. Pause gets you back.
 
 **Hover and watch** take C++ expressions in the stopped frame: locals, `this->SlateWindows`, member chains,
 casts. Function calls (`Actor->GetName()`) are untested; read fields or expand the value instead. A global from a

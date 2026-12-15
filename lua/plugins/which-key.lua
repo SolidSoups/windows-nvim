@@ -16,7 +16,7 @@ return {
 			{ "<leader>n", group = "Neovim" },
 			{ "<leader>q", group = "Quickfix" },
 			{ "<leader>r", group = "Rename / session" },
-			{ "<leader>s", group = "Split" },
+			{ "<leader>w", group = "Window" },
 		},
 	},
 	keys = {

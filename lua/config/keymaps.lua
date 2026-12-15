@@ -17,9 +17,9 @@ vim.keymap.set("n", "<leader>qc", ":cclose<CR>", { silent = true, desc = "Quick 
 vim.keymap.set("n", "<leader>qx", ":cdelete<CR>", { silent = true, desc = "Quick fix remove" })
 vim.keymap.set("n", "<leader>qa", ":QFAdd<CR>", { silent = true, desc = "Quick fix add" })
 
--- window management
-vim.keymap.set("n", "<leader>sv", ":vsplit<CR><C-w>l", { silent = true, desc = "Split vertically" })
-vim.keymap.set("n", "<leader>sh", ":split<CR><C-w>j", { silent = true, desc = "Split horizontally" })
+-- window management. Under <leader>w, not <leader>s: leap's <leader>s would wait for a second key
+vim.keymap.set("n", "<leader>wv", ":vsplit<CR><C-w>l", { silent = true, desc = "Split vertically" })
+vim.keymap.set("n", "<leader>wh", ":split<CR><C-w>j", { silent = true, desc = "Split horizontally" })
 
 -- add lsp keymaps on lsp attach
 vim.api.nvim_create_autocmd("LspAttach", {

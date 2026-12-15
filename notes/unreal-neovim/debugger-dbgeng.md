@@ -644,10 +644,10 @@ event the callbacks continue: a 500 ms cap ran 2182 ms, one call 97 s. The deadl
 | Breakpoint inside the callee | 40/40, skipped |
 | Lock held by a frozen thread (critical section, SRW lock) | 40/40 each after thawing at 100 ms (~half the calls needed it), avg 60-75 ms |
 | Call still running at the cap | left running, returned 1.7 s later, thread restored, other threads' hits normal meanwhile |
-| Detach with a call in flight | 4/4: thread finished the call and restored itself with no debugger |
+| Detach with a call in flight | 6/6 rerun on the final probe: target alive, no corrupt registers, the thread restored itself with no debugger (an earlier "4/4" here wrongly included a run whose call had already ended) |
 | Pause during a call | break-in after 2 ms; call finished later and was restored |
 | Rewinding a thread blocked in the kernel | **doesn't work**: 0 hits on it afterwards, it never came back |
-| Debugger killed mid-call, others frozen, no breakpoint armed | threads thawed by themselves, call restored itself (4/6; 2 died `0x80000003`, most likely queued late hits of the just-removed breakpoint, address not captured). With a breakpoint armed the target dies, the known kill problem |
+| Debugger killed mid-call, others frozen, our breakpoint already cleared | final probe: 6/8 targets alive and running, 2/8 died with exit code low byte 3 (`0x80000003`). Cause not proven; queued late hits of the cleared breakpoint are the suspect. Earlier runs not counted (some calls had returned early). With the breakpoint still armed: died 4/4; armed with no call made: survived the one run tried |
 
 How it works (replaces "return breakpoint at the entry point" in the design above):
 

@@ -45,6 +45,7 @@ Inside the panels (dap-view): `]v` / `[v` switch panels, `g?` lists the keys.
 | Breakpoints | `<CR>` jump, `d` delete, `i` toggle, `s` set condition, `m` set log message |
 | Threads | `<CR>` jump to frame, `f` filter, `t` show or hide library frames |
 | Repl | debugger commands (`ld UnrealEditor_Engine`, `k`, `lm`, …) |
+| Logpoints (`L`) | only logpoint output, with time and `File.cpp:line`; `<CR>` jumps to the logpoint. Workaround (2026-12-15): `<leader>dl` stores messages as `$LP$ <text>` and the tab keeps lines with that prefix, so logpoints set with `m` in Breakpoints don't show. Real fix: the adapter tags logpoint output with its source and line |
 
 Commands: `:UnrealAttach`, `:UnrealDetach`, `:UnrealBuildDebug` (build, launch, attach from the first frame so
 startup code can be debugged), and the `<leader>u` menu's Attach Debugger.

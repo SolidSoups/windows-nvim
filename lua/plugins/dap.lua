@@ -47,17 +47,274 @@ local function continue_or_attach()
     end
 end
 
-local function conditional_breakpoint()
-    require("dap").set_breakpoint(vim.fn.input("Condition: "))
+-- a prompt in a float under the cursor, instead of vim.fn.input on the command line. There, text past the screen
+-- width redrew the whole prompt on a new line at every key, and Esc / Ctrl+C raised "Keyboard interrupt". Here long
+-- text wraps and the float grows. <CR> confirms; Esc or Ctrl+C (either mode) or leaving the float cancels.
+-- on_confirm gets the text with any pasted line breaks joined by spaces, and isn't called on cancel
+local function float_input(title, default, on_confirm)
+    local origin = vim.api.nvim_get_current_win()
+    local buf = vim.api.nvim_create_buf(false, true)
+    vim.bo[buf].bufhidden = "wipe"
+    vim.api.nvim_buf_set_lines(buf, 0, -1, false, { default or "" })
+    local width = math.max(20, math.min(100, vim.o.columns - 6))
+    local win = vim.api.nvim_open_win(buf, true, {
+        relative = "cursor",
+        row = 1,
+        col = 0,
+        width = width,
+        height = 1,
+        -- a title needs a border; leave the style to 'winborder' when it sets one
+        border = (vim.o.winborder == "" or vim.o.winborder == "none") and "rounded" or nil,
+        title = " " .. title .. " ",
+        style = "minimal",
+    })
+    vim.wo[win].wrap = true
+
+    local done = false
+    local function finish(text)
+        if done then
+            return
+        end
+        done = true
+        vim.cmd("stopinsert")
+        if vim.api.nvim_win_is_valid(win) then
+            vim.api.nvim_win_close(win, true)
+        end
+        if vim.api.nvim_win_is_valid(origin) then
+            vim.api.nvim_set_current_win(origin)
+        end
+        if text then
+            on_confirm(text)
+        end
+    end
+    local function confirm()
+        local lines = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
+        finish(vim.trim(table.concat(lines, " ")))
+    end
+    local function cancel()
+        finish(nil)
+    end
+
+    local opts = { buffer = buf, nowait = true }
+    vim.keymap.set({ "i", "n" }, "<CR>", confirm, opts)
+    vim.keymap.set({ "i", "n" }, "<Esc>", cancel, opts)
+    vim.keymap.set({ "i", "n" }, "<C-c>", cancel, opts)
+    vim.keymap.set("n", "q", cancel, opts)
+    -- grow with the wrapped text, up to a third of the screen
+    local function fit()
+        if vim.api.nvim_win_is_valid(win) then
+            local height = vim.api.nvim_win_text_height(win, {}).all
+            vim.api.nvim_win_set_height(win, math.max(1, math.min(height, math.floor(vim.o.lines / 3))))
+        end
+    end
+    vim.api.nvim_create_autocmd({ "TextChanged", "TextChangedI" }, { buffer = buf, callback = fit })
+    fit() -- a long condition being edited already needs more than one row
+    vim.api.nvim_create_autocmd("WinLeave", {
+        buffer = buf,
+        once = true,
+        callback = function()
+            vim.schedule(cancel)
+        end,
+    })
+    vim.cmd("startinsert!")
 end
 
--- set_breakpoint takes (condition, hit_condition, log_message); nil skips a slot
+-- the breakpoint already on the cursor line, if any, so a prompt can start from its text and keep its other parts
+local function breakpoint_here()
+    local buf = vim.api.nvim_get_current_buf()
+    local line = vim.api.nvim_win_get_cursor(0)[1]
+    for _, bp in ipairs(require("dap.breakpoints").get(buf)[buf] or {}) do
+        if bp.line == line then
+            return bp
+        end
+    end
+    return {}
+end
+
+-- WORKAROUND (2026-12-15): the adapter sends logpoint lines and Unreal's own log lines as the same plain console
+-- output, so nothing tells them apart. Every message <leader>dl sets starts with LP_PREFIX, and the Logpoints tab
+-- keeps only output lines that start with it. A message set elsewhere (m in dap-view's Breakpoints panel) has no
+-- prefix and doesn't show in the tab. Real fix, for another day: the adapter puts the logpoint's file and line on its
+-- output event (~/docs/neovim/debugging.md, "Logpoints tab")
+local LP_PREFIX = "$LP$ "
+
+local function strip_lp_prefix(text)
+    if text and vim.startswith(text, LP_PREFIX) then
+        return text:sub(#LP_PREFIX + 1)
+    end
+    return text
+end
+
+-- set_breakpoint takes (condition, hit_condition, log_message) and replaces what the line had, so each prompt edits
+-- its own part and passes the other two through: a logpoint keeps its condition and hit count. Empty text clears
+-- that part only. decode turns the stored text into what the prompt shows; encode turns typed text back
+local function edit_breakpoint(title, field, decode, encode)
+    local bp = breakpoint_here()
+    local shown = decode and decode(bp[field]) or bp[field]
+    float_input(title, shown, function(text)
+        local parts = { condition = bp.condition, hitCondition = bp.hitCondition, logMessage = bp.logMessage }
+        if text == "" then
+            parts[field] = nil
+        else
+            parts[field] = encode and encode(text) or text
+        end
+        require("dap").set_breakpoint(parts.condition, parts.hitCondition, parts.logMessage)
+    end)
+end
+
+local function conditional_breakpoint()
+    edit_breakpoint("Condition (a comparison, no function calls)", "condition")
+end
+
 local function hit_count_breakpoint()
-    require("dap").set_breakpoint(nil, vim.fn.input("Hit count (N, >= N, % N): "))
+    edit_breakpoint("Hit count: N, >= N, % N", "hitCondition")
 end
 
 local function logpoint()
-    require("dap").set_breakpoint(nil, nil, vim.fn.input("Log message ({expr} prints a value): "))
+    edit_breakpoint("Log message: {expr} prints a value", "logMessage", strip_lp_prefix, function(text)
+        return LP_PREFIX .. strip_lp_prefix(text)
+    end)
+end
+
+-- the Logpoints tab in dap-view: only the output lines that start with LP_PREFIX, prefix removed, newest last, each
+-- with the time it arrived and the logpoint it came from. <CR> jumps to that logpoint. Cleared when a session starts
+local logpoints = {
+    buf = nil,
+    rows = {}, -- { time, file, line, text }
+    max_rows = 5000,
+    patterns = {}, -- logMessage -> Lua pattern matching its printed text
+}
+
+-- a logpoint's message as a pattern for the line it prints: {expr} matches anything, {{ and }} are literal braces
+local function logpoint_pattern(message)
+    local cached = logpoints.patterns[message]
+    if cached then
+        return cached
+    end
+    local parts, i = { "^" }, 1
+    while i <= #message do
+        local two = message:sub(i, i + 1)
+        if two == "{{" or two == "}}" then
+            table.insert(parts, "%" .. two:sub(1, 1))
+            i = i + 2
+        elseif message:sub(i, i) == "{" and message:find("}", i + 1, true) then
+            table.insert(parts, ".-")
+            i = message:find("}", i + 1, true) + 1
+        else
+            table.insert(parts, (message:sub(i, i):gsub("%p", "%%%0")))
+            i = i + 1
+        end
+    end
+    table.insert(parts, "$")
+    local pattern = table.concat(parts)
+    logpoints.patterns[message] = pattern
+    return pattern
+end
+
+-- which logpoint printed text: the first prefixed one whose message matches. Two logpoints whose messages look
+-- alike can be confused; a unique first word (DMG, SEND) avoids it
+local function find_logpoint(text)
+    for buf, bps in pairs(require("dap.breakpoints").get()) do
+        for _, bp in ipairs(bps) do
+            local message = strip_lp_prefix(bp.logMessage)
+            if message ~= bp.logMessage and text:match(logpoint_pattern(message)) then
+                return vim.api.nvim_buf_get_name(buf), bp.line
+            end
+        end
+    end
+end
+
+local function format_row(row)
+    local where = row.file and (vim.fs.basename(row.file) .. ":" .. row.line) or "?"
+    return row.time .. "  " .. where .. "  " .. row.text
+end
+
+local function redraw_logpoints()
+    local buf = logpoints.buf
+    if not (buf and vim.api.nvim_buf_is_valid(buf)) then
+        return
+    end
+    local lines = vim.tbl_map(format_row, logpoints.rows)
+    vim.bo[buf].modifiable = true
+    vim.api.nvim_buf_set_lines(buf, 0, -1, false, #lines > 0 and lines or { "No logpoint output yet" })
+    vim.bo[buf].modifiable = false
+end
+
+local function add_logpoint_row(text)
+    local file, line = find_logpoint(text)
+    local row = { time = os.date("%H:%M:%S"), file = file, line = line, text = text }
+    table.insert(logpoints.rows, row)
+
+    local buf = logpoints.buf
+    if not (buf and vim.api.nvim_buf_is_valid(buf)) then
+        return
+    end
+    -- windows already showing the last line keep following new rows; one scrolled up stays put
+    local following = {}
+    for _, win in ipairs(vim.fn.win_findbuf(buf)) do
+        following[win] = vim.api.nvim_win_get_cursor(win)[1] >= vim.api.nvim_buf_line_count(buf)
+    end
+    if #logpoints.rows > logpoints.max_rows then
+        -- drop the oldest fifth in one go, so a busy logpoint doesn't redraw the whole buffer on every line
+        logpoints.rows = vim.list_slice(logpoints.rows, math.floor(logpoints.max_rows / 5) + 1)
+        redraw_logpoints()
+    elseif #logpoints.rows == 1 then
+        redraw_logpoints() -- replaces the "No logpoint output yet" line
+    else
+        vim.bo[buf].modifiable = true
+        vim.api.nvim_buf_set_lines(buf, -1, -1, false, { format_row(row) })
+        vim.bo[buf].modifiable = false
+    end
+    for win, follow in pairs(following) do
+        if follow and vim.api.nvim_win_is_valid(win) then
+            vim.api.nvim_win_set_cursor(win, { vim.api.nvim_buf_line_count(buf), 0 })
+        end
+    end
+end
+
+-- opens the logpoint under the cursor in a file window, never in dap-view's own window (it has winfixbuf)
+local function jump_to_logpoint()
+    local row = logpoints.rows[vim.api.nvim_win_get_cursor(0)[1]]
+    if not (row and row.file) then
+        return
+    end
+    local target
+    for _, win in ipairs(vim.api.nvim_tabpage_list_wins(0)) do
+        local buf = vim.api.nvim_win_get_buf(win)
+        if vim.api.nvim_win_get_config(win).relative == "" and vim.bo[buf].buftype == "" and not vim.wo[win].winfixbuf then
+            target = win
+            break
+        end
+    end
+    if target then
+        vim.api.nvim_set_current_win(target)
+    else
+        vim.cmd("topleft split")
+        vim.wo.winfixbuf = false
+    end
+    vim.cmd.edit(vim.fn.fnameescape(row.file))
+    vim.api.nvim_win_set_cursor(0, { math.min(row.line, vim.api.nvim_buf_line_count(0)), 0 })
+    vim.cmd("normal! zz")
+end
+
+-- dap-view asks for the tab's buffer once and reuses it while it's valid; rows live in logpoints.rows, so a
+-- recreated buffer is redrawn from them
+local function logpoints_buffer()
+    local buf = vim.api.nvim_create_buf(false, true)
+    vim.bo[buf].bufhidden = "hide"
+    vim.bo[buf].filetype = "dap-logpoints"
+    logpoints.buf = buf
+    redraw_logpoints()
+    local opts = { buffer = buf, nowait = true }
+    vim.keymap.set("n", "<CR>", jump_to_logpoint, vim.tbl_extend("force", opts, { desc = "Jump to the logpoint" }))
+    -- dap-view's own views get these from dap-view; a custom view has to set them itself
+    vim.keymap.set("n", "]v", function()
+        require("dap-view").navigate({ count = vim.v.count1, wrap = true })
+    end, vim.tbl_extend("force", opts, { desc = "Next view" }))
+    vim.keymap.set("n", "[v", function()
+        require("dap-view").navigate({ count = -vim.v.count1, wrap = true })
+    end, vim.tbl_extend("force", opts, { desc = "Previous view" }))
+    return buf
 end
 
 -- dap.pause() with no thread opens a picker of every editor thread (~90). The adapter breaks in all threads
@@ -240,6 +497,20 @@ return {
                 end
             end
 
+            -- feed the Logpoints tab. A listener runs next to nvim-dap's own output handling, so the REPL still gets
+            -- every line. The adapter sends each logpoint line as one event ending in a newline
+            dap.listeners.after.event_output["logpoints_tab"] = function(_, body)
+                local output = body.output or ""
+                if vim.startswith(output, LP_PREFIX) then
+                    add_logpoint_row((output:sub(#LP_PREFIX + 1):gsub("[\r\n]+$", "")))
+                end
+            end
+            -- a new session starts with an empty tab, so an old run's lines don't mix in
+            dap.listeners.after.event_initialized["logpoints_tab"] = function()
+                logpoints.rows = {}
+                redraw_logpoints()
+            end
+
             -- linked to diagnostic groups, so they follow the colorscheme
             vim.fn.sign_define("DapBreakpoint", { text = "●", texthl = "DiagnosticError" })
             vim.fn.sign_define("DapBreakpointCondition", { text = "◆", texthl = "DiagnosticError" })
@@ -258,8 +529,17 @@ return {
         opts = {
             winbar = {
                 -- no console or exceptions: an attached editor has no terminal, and Unreal doesn't use C++ exceptions
-                sections = { "scopes", "watches", "threads", "breakpoints", "repl" },
+                sections = { "scopes", "watches", "threads", "breakpoints", "repl", "logpoints" },
                 default_section = "scopes",
+                custom_sections = {
+                    logpoints = {
+                        label = "Logpoints",
+                        keymap = "L",
+                        buffer = logpoints_buffer,
+                        -- the buffer is kept current as lines arrive, so switching to the tab has nothing to do
+                        action = function() end,
+                    },
+                },
             },
             windows = { size = 0.3, position = "below" },
             -- open when a session starts, close when it ends

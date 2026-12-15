@@ -246,6 +246,8 @@ breakpoint in it, or a name looked up in it. LLDB opened all 1,000+ PDBs on atta
    - Unit tests: 125 pass, 16 skipped. The 16 (`DebuggerSessionIntegration.*`, one `DapServerLive`) want the Windows SDK
      debuggers' `dbgeng.dll`, not installed here, and the programs in `test-targets/`, which the `dap-dbgeng-tests` build target leaves out.
      They pass (141 of 141) after a full build with `DAP_DBGENG_WINDBG_PATH=C:\Windows\System32\dbgeng.dll`. Run them that way from now on.
+16. (2026-12-16, fork `1d5198f`, `d100ff5`) **Function calls by name in logpoints** and a **crash log** for the adapter itself. See "v1: calls by name
+    in logpoints" and "The adapter crash under fast breakpoint edits" below. New file the adapter needs: `msdia140.dll` next to the exe.
 
 ### Root cause 26 work (2026-12-14/15): a skipped hit drops a step in progress
 
@@ -522,7 +524,7 @@ Testing gotchas from this round:
   sending `continue` (cost me two false "no stop" runs on 2026-12-13). Fixed in the fork's copy.
 - In bash, start headless Neovim directly; `Start-Process -ArgumentList` splits `luafile <path>` into two args.
 
-## Function calls in conditions, logpoints and watches (2026-12-14, engine built in patch 15, no user syntax yet)
+## Function calls in conditions, logpoints and watches (2026-12-14; logpoints work since patch 16)
 
 User request: conditions and logpoints that call functions (`IsValid()`, `GetName()`). Probed with a small program
 (scratchpad `fn/fn.cpp`: free function `Twice(int)`, members `IsAlive()`, `Scaled(int)`, virtual `GetName()`;
@@ -789,10 +791,10 @@ On a small file: `/Ob2` left no copies; `/Ob0` left one of every function that i
 is an `XmlConfigFile` setting that also has `RequiresUniqueBuildEnvironment`, and turns into `/Ob0`; whether an installed engine accepts
 it was never tried. The user decided that inlining stays on.
 
-### v1: calls by name in logpoints (steps 3 and 4, 2026-12-15, PARKED, not released)
+### v1: calls by name in logpoints (steps 3 and 4, 2026-12-15/16, patch 16)
 
-**Where.** Fork branch `wip/logpoint-calls`, commit `6fc1e9a`, pushed to `mine`. `unreal-fixes` (`7633c79`) doesn't have it, and the
-adapter that Neovim runs was rebuilt from `unreal-fixes`. `msdia140.dll` still lies next to the exe; the released code ignores it.
+**Where.** Fork branch `unreal-fixes`, patch 16. `msdia140.dll` must lie next to the exe; the build copies it there. The old branch
+`wip/logpoint-calls` is replaced by this and also holds the dropped interrupt delay: don't build from it.
 
 **What it does.** `{Request.Target.GetKind()}`, `{ptr->Method(1)}`, `{Func(x)}`, `{Class::Static(x)}`, chains, a leading `!`, and one
 comparison with a plain value, `Enum::Value` included. Logpoints only. Enums print as plain ones do: `Crawler (0x2)`. Floats don't: a
@@ -828,29 +830,32 @@ call prints `5`, a plain field `5.000000`. Pointers print with their type.
 - 74 expressions without a call print the same text with the old and the new adapter, in the same process.
 - `calltest.py`: values, nine (the ninth outstanding call is refused), notice, crash, limit, pause, plain, other_break, edit, detach,
   never, and stress seed 2 (163 pauses) pass. Unit tests with System32's dbgeng: 148 of 148.
-- The hex enum format came after those runs; `values` and the editor run below are from after it. The crash log and the interrupt change
-  came last: **only the edit stress has run with them**, no unit tests.
+- All of it ran again on the released build, and so did the 148 unit tests.
+- Pace test (`human.py edits`) with a call in every logpoint: pass.
 
 **Editor, one run on a Slate line** (`edtest.py names`, PASS): `GetCursorRadius()`, `GetDragTriggerDistance()` and `IsTicking()` equal the
 fields they read; `GetUserIndexForController(3)` is 3; first result after 0.15-0.3 s; unknown names in a call are refused at once; an
 unknown plain name costs 12 s once, announced, then nothing. The editor was healthy after the detach and closed normally.
 
+**Your game code** (`tools/unreal/gamecode.py`, 2026-12-16, PASS). It starts an editor with `-waitforattach`, sets the logpoints once the game module is
+loaded, and lets two of the project's automation tests hit them:
+
+- `GetKind()` on two `FDS_DamageTarget`s: `None (0x0)` and `Crawler (0x2)`; `!= EDS_DamageTargetKind::None`: false and true. The script made the
+  two objects itself, because nothing in the tests has one. `Actor` was not seen.
+- `IsValid()` and `GetNumAlive()`: `<error: IsValid is inlined here, no copy to call>`.
+- `Context.Storage.CountOccupied()` equals the field `AliveCount`: 8, then 7.
+- `IsZero()` on `FVector` and `FVector2D` agrees with the fields, zero and not zero.
+
+**Older editor scenarios** on this build: `log_then_break`, `mt_condition`, `pause_while_logging`, `calls`, `calls_threads`: pass.
+
+**Cost per hit in the editor** (100 expressions in one line): a hit 2-3 ms; a field 0.3 ms; a call 2.1-2.4 ms; `{CursorRadius}` without `this->` 1 s.
+
 **Not tested.**
 
-- Anything in the game module: `GetKind()`, its comparison, the "inlined here" message on the real `IsValid()`.
-  `tools/unreal/gamecode.py` is written for that and **has never run**. It starts an editor with `-waitforattach`, runs two of the project's
-  automation tests, and puts logpoints in `DS_SwarmQueries::QueryBox` and `DoBoundsOverlap`.
-- The cost per hit in the editor. `edtest.py names_cost` prints 0.00 ms for everything, so its measurement is wrong: it has to time from a
-  logpoint just before line 1631 to the one on it.
-- The four older editor scenarios (`log_then_break`, `mt_condition`, `pause_while_logging`, `calls*`) with this build.
-- Live Coding for real, and a second PC building with the DIA copy step.
+- A `DamageRequest.Target` from real play. Line: `DS_DamageWorldSubsystem.cpp:157`, `switch (DamageRequest.Target.GetKind())`.
+- Live Coding for real (a patched function on the test program works), and a second PC building with the DIA copy step.
 
-**Next action.** `git switch wip/logpoint-calls`, run `build.cmd`, rerun `names.py`, `calltest.py` and the unit tests. Then run
-`gamecode.py` (outer timeout 12 min or more; it closes its editor), fix `names_cost`, and run the older scenarios. After that:
-`debugging-guide.md` (what can be called, what is refused, and that a call runs real code with its side effects on every hit), the fork's
-docs (patch 16, `msdia140.dll` in the portable build), merge, report.
-
-### The adapter crash under fast breakpoint edits (2026-12-15, fix on the branch, not released)
+### The adapter crash under fast breakpoint edits (2026-12-15, open, beyond normal use)
 
 **Seen.** The adapter exits with `0xC0000005` after 1000 or more breakpoint edits a few ms apart, and the target dies with it. **Not caused by
 v1:** the released code crashed in 3 of 8 runs of 1500 edits, the v1 build in 3 of 8, then 1 of 6 and 2 of 14. Never seen in normal use.
@@ -860,20 +865,31 @@ the same. The last log line is always `interrupt N sent`, about 1 ms after the t
 
 **Likely cause.** `SetInterrupt` from the request thread arrives while `WaitForEvent` is still starting. Not proven: dbgeng wasn't disassembled.
 
-**Fix on the branch.** `interrupt()` waits until `WaitForEvent` has run for 5 ms. After it: 19 runs, 28,500 edits, no crash, and one resent
-interrupt. Before it, runs often needed one or two, so the lost interrupts of patch 14 may have the same cause.
+**Tried and dropped: waiting 5 ms before `SetInterrupt`.** No crash in 28,500 edits, but it makes something worse. In 2 of about 38,000 interrupts
+the target froze: every thread kept one suspend count too many, the adapter noticed nothing, and the target stayed frozen after the detach. One
+of the two came at a person's pace (the 30th time 20 files were set). The released code: 0 in about 37,000 interrupts of the same test. The
+difference isn't proof (about 2 expected), but the user's rule was "ship it if it passes", and it didn't. The retry after a refused
+`SetInterrupt` (`0x8000FFFF`, seen once) was dropped too: it never ran.
 
-**Still unexplained.**
+**At a person's pace nothing is wrong with the released code.** `tools/unreal/human/human.py`: single edits 0.3-2 s apart with pause, step and
+stops for 5 minutes, and the clear-all burst. `<leader>dx` is nvim-dap's `clear_breakpoints()`, which sends one `setBreakpoints` per buffer without
+waiting for answers. 10 and 20 files, set and cleared 30 times each: every logpoint printed within 0.3 s, the target always ran on. At 10 times
+that pace, 17,000 and 16,000 interrupts: no crash, no freeze.
 
-- 3 of those 19 runs failed the last check: the logpoint set after the 1500 edits gave fewer than 2 lines in 8 s. One run before the fix did too.
-- Once, `SetInterrupt` returned `0x8000FFFF`; the edit failed and a stray stop followed. `interrupt()` now tries again for 200 ms. That retry
-  has never been seen to run.
+**When it does crash.** Only single edits sent one after the other as fast as the adapter answers, on a line that is hit all the time.
+`names.py refused` does that too and crashed once in 12 runs. After such a burst a
+new logpoint sometimes stayed silent (4 runs, all on v1 builds, one of them without the delay); never at a person's pace.
 
-**Ruled out.** The call code (no calls were made, and the stack has none), a refused interrupt, memory (the adapter was small).
+**What stays.** The crash log: `[crash]` lines on stderr and `%TEMP%\dap-dbgeng-<pid>.dmp`. `crash_names.py` adds function names from the map file of the
+same build, `dump_where.py` reads the address from a dump.
 
-**Reproduce.** On the branch: build `tools/unreal/call-engine-probe/build.cmd`, then `python -I -X utf8 edits.py x 14` (`DAPDBGENG` picks another
-adapter). A crashing adapter now logs `[crash]` lines and writes `%TEMP%\dap-dbgeng-<pid>.dmp`; `tools/unreal/crash_names.py` adds function names
-from the map file of the same build.
+**Ruled out.** The call code (the released build does it, and the stack has none), a refused interrupt, memory.
+
+**Reproduce.** `tools/unreal/call-engine-probe/`: `build.cmd`, then `python -I -X utf8 edits.py x 14` (`DAPDBGENG` picks another adapter).
+
+**A step that never finishes** showed up in the same test on both builds. How often:
+2 of about 190 steps on the released code without calls, **7 of 43 with a call in every logpoint** (2 runs). Why calls make it worse wasn't looked into. It is the known gap (a logpoint hit on another
+thread swallows the step, D2), it only happened with a logpoint set, and a pause gets the target back.
 
 ## Function calls: process log
 
@@ -911,6 +927,7 @@ user; the rest the planner decides and logs here.
 | 2026-12-15 | 5 | **Decision (user):** inlining stays on in their builds; they rely on it to speed up slow iteration loops. Build options A and B are dropped. Step 5 is field-reading rules, `TArray::Num()` and `IsValid(UObject*)` first, after v1 is accepted |
 | 2026-12-15 | 3+4 | v1 works on the test program (103/103 values, 34 refusals, 74 call-free expressions unchanged). The adapter exited once under 1200+ back-to-back edits. **User asked for a time cap;** planner set 30 min, then record it as an open issue with crash capture and move on to the editor test |
 | 2026-12-15 | — | **User: stop the adapter-exit hunt and pause all work.** v1 isn't accepted: editor test, guide and release are still to do. Programmer records its state and parks unfinished code on a separate branch |
+| 2026-12-15 | 3+4 | **User: pause cancelled, continue. Stress tests matter, at a pace a person can reach.** Planner's scale: edits 0.3-2 s apart for 5 min, plus clear-all bursts over 10 and 20 files (one `setBreakpoints` per file, from one keypress); after each, a logpoint must print within 2 s. Interrupt delay ships as its own commit if it passes; then v1's game-module test, guide, release |
 
 ### Resume here (written 2026-12-15, work paused by the user)
 
@@ -946,11 +963,11 @@ user; the rest the planner decides and logs here.
 ## Open issues
 
 - **The adapter can crash when breakpoints are edited many times within milliseconds** (about 1 in 5000 edits, the released build too). The
-  target dies with it. A fix is on `wip/logpoint-calls`, see "The adapter crash under fast breakpoint edits".
-- **After such a burst a new logpoint sometimes stays silent** (seen in 4 runs of the branch builds; the released build passed its 5 complete runs). Cause unknown.
+  target dies with it. Not seen at a person's pace. See "The adapter crash under fast breakpoint edits".
 - **`{Member}` without `this->` costs about 1 s per hit in the editor.** Write `{this->Member}`.
 - **An interrupt sometimes gets lost in dbgeng** (2 of 880 in the final `latehit.py` run); cause unknown, recovered after 0.5 s by patch 14.
-- **A failing logpoint expression costs about 2 s per hit** (a misspelled name in a watch: 23 s) and nearly stops the editor (`{$TID}` on `SleepNoStats`: 4 lines and 0-1 frames in 8 s; without it 2263 lines, 24 frames).
+- **Stepping while a busy logpoint is set loses steps**, more often when the logpoint calls a function (7 of 43). Known gap, D2.
+- **A failing expression in a condition or watch is slow** (a misspelled name in a watch: 23 s); in logpoints it costs that once since patch 16. Before: and nearly stops the editor (`{$TID}` on `SleepNoStats`: 4 lines and 0-1 frames in 8 s; without it 2263 lines, 24 frames).
 - **A `__debugbreak` is sometimes reported twice** (1 in ~70, 2 ms apart); a second continue clears it. No work planned.
 - **Killing the adapter during a function call can kill the target** (patch 15). Survival isn't promised.
 

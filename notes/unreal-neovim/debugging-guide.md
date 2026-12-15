@@ -66,9 +66,34 @@ count. The count restarts when you set the breakpoint again or attach again.
 
 **Logpoints** print to the Repl panel and keep running: `Tick {TickType}` prints `Tick PlatformAndInput (0x2)`.
 Use `{{` and `}}` for literal braces. Combine one with a hit count (`% 10`) to sample a hot line.
-`{expr}` and conditions read memory only: they cannot call functions, so `{Target.IsValid()}` prints
-`<error: ...>`. Read the fields the function would check instead (`{Target.Actor.DebugPtr}`).
 For a member of the current object write `{this->Member}`, not `{Member}`: the short form costs about 1 s per hit in the editor.
+
+**Calling functions in logpoints.** Conditions, watches and hover can't call anything: they only read memory.
+
+| Write | Example |
+|---|---|
+| a method on an object or pointer | `{Request.Target.GetKind()}`, `{Enemy->GetHealth()}` |
+| a chain | `{First->Next()->Count()}` |
+| a free or static function | `{Twice(4)}`, `{UMyLibrary::Static(Count)}` |
+| `!` in front, or one comparison with a plain value | `{!Box.IsEmpty()}`, `{Target.GetKind() != EKind::None}` |
+
+**A call runs the real code in the editor, at every hit, with everything it does**: a function that spawns, logs, locks
+or changes a value does so each time the line is reached. Call only functions that just look something up.
+
+What is refused, with `<error: reason>` in the log line:
+
+- **Inlined functions:** `IsValid is inlined here, no copy to call`. Unreal inlines small functions in DebugGame too, so this is common:
+  `TArray::Num()` and `IsValid(Object)` can't be called. Read the fields instead (`{Items}` shows `Num=`).
+- More than one function that fits, a wrong argument count, unknown names.
+- Functions that return a struct or string by value (`GetName()`, `GetActorLocation()`).
+- A null or unreadable object, or a variable the compiler has dropped at that line.
+- Modules whose PDB isn't from the same build as the loaded DLL.
+
+Cost in an editor: about 2 ms per call at each hit, on top of 2-3 ms for the hit itself (a field: 0.3 ms).
+
+Limits: all calls of one log line together get 5 seconds. A call that takes longer is left running and the line says so. A call that
+crashes is caught, and that logpoint doesn't call it again until you edit it. Other threads run on when a call takes over 0.1 s; breakpoint hits
+they pass in that time are counted in a console line.
 
 A **condition that can't be evaluated stops**, as in Visual Studio: a typo, a function call, or a variable the
 compiler optimized out at that line (engine code is optimized; `TickType` reads at the top of
@@ -77,15 +102,15 @@ Locals at that stop.
 
 **Known gap:** stepping over (or out of) a call whose body hits a breakpoint with a false condition, a logpoint or an
 unmet hit count does not finish the step: the editor runs on to the next stop. Disable those breakpoints while you
-step through that code.
+step through that code. A busy logpoint on another thread does the same, more often if it calls a function. Pause gets you back.
 
 **Hover and watch** take C++ expressions in the stopped frame: locals, `this->SlateWindows`, member chains,
 casts. Function calls (`Actor->GetName()`) are untested; read fields or expand the value instead. A global from a
 module whose symbols aren't loaded needs the module name: `UnrealEditor_Core!GEngineIni`,
 `UnrealEditor_Engine!GWorld`.
 
-**Logpoint expressions must be valid.** One that prints `<error: ...>` takes about 2 seconds per hit, so on a busy line it
-nearly freezes the editor. Fix or remove it.
+**A misspelled name in a logpoint** is searched for in every module once: the editor stands still for about 12 s, and the Repl says so
+first. After that it prints `<error: ...>` at no cost until you edit the breakpoint. Inside a call, an unknown name is refused at once.
 
 **Pause** stops the editor on a thread Windows injects for the break, which has no source. Open the Threads panel
 and pick the game thread (its stack runs through `FEngineLoop::Tick`), then step or inspect from there.

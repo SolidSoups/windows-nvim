@@ -736,7 +736,7 @@ Sources: learn.microsoft.com "Wait Chain Traversal", "GetThreadWaitChain", "Work
 "NtCreateThreadStateChange"; windows-internals.com "Thread and Process State Change"; UE 5.8 source
 `WindowsPlatformMutex.h`, `MicrosoftPlatformManualResetEvent.cpp`, `WindowsPlatformCrashContext.cpp`.
 
-### Finding and typing the function (steps 3 and 4: research 2026-12-15, plan not approved yet)
+### Finding and typing the function (steps 3 and 4: research 2026-12-15, plan approved)
 
 Probes, fork `tools/unreal/symbol-probe/`: `sym.cpp` (functions by name), `mem.cpp` (class members, vtable slots, folded
 functions), `imp.cpp` (search across modules), `stepprobe.py` (calls and evaluator times in an editor).
@@ -781,6 +781,100 @@ Give scripts their own deadline that is shorter than the outer one.
 Sources: UE 5.8 `Platform.h`, `WindowsPlatform.h`, `Array.h`, `Object.h`, `Vector.h`, `LC_FunctionPatcher.cpp`; learn.microsoft.com "Debug
 Interface Access SDK", "Visual Studio 2015 Redistribution", "2017 redistribution vs".
 
+**The user's own `IsValid()` calls have no copy to call.** `FDS_DamageTarget::IsValid` and `FDS_CrawlerHandle::IsValid` are in the
+PDB with address 0. `FDS_DamageTarget::GetKind` has a copy (416 bytes, returns the enum `EDS_DamageTargetKind`, 1 byte). Cause: Unreal
+compiles DebugGame with `/Od` but also `/Ob2`, so inline functions are still inlined, plain functions in a class body included.
+On a small file: `/Ob2` left no copies; `/Ob0` left one of every function that is used, `__forceinline` ones too;
+`#pragma inline_depth(0)` left copies of ordinary inline functions, not of `__forceinline` ones. `bUseInlining` in Unreal's build tool
+is an `XmlConfigFile` setting that also has `RequiresUniqueBuildEnvironment`, and turns into `/Ob0`; whether an installed engine accepts
+it was never tried. The user decided that inlining stays on.
+
+### v1: calls by name in logpoints (steps 3 and 4, 2026-12-15, PARKED, not released)
+
+**Where.** Fork branch `wip/logpoint-calls`, commit `6fc1e9a`, pushed to `mine`. `unreal-fixes` (`7633c79`) doesn't have it, and the
+adapter that Neovim runs was rebuilt from `unreal-fixes`. `msdia140.dll` still lies next to the exe; the released code ignores it.
+
+**What it does.** `{Request.Target.GetKind()}`, `{ptr->Method(1)}`, `{Func(x)}`, `{Class::Static(x)}`, chains, a leading `!`, and one
+comparison with a plain value, `Enum::Value` included. Logpoints only. Enums print as plain ones do: `Crawler (0x2)`. Floats don't: a
+call prints `5`, a plain field `5.000000`. Pointers print with their type.
+
+**How it's built** (all under `src/`):
+
+- `util/call_expression`: the parser. It only checks the shape. Text without `name(` takes the old path.
+- `debugger/pdb_symbols`: DIA. `msdia140.dll` is loaded from the adapter's own folder by full path; CMake copies it there. A PDB is
+  used only if its GUID and age match the module in the target's memory. Names come from the function at the breakpoint: locals that
+  have a location at that address, members, the module, then the modules it imports. Results are kept until a module loads or unloads.
+- `debugger/debugger_session_call_expression.cpp`: the interpreter. It picks the overload, converts the arguments, checks the object
+  (readable, and a class with virtual functions has a real virtual table), reads virtual slots at run time, calls the engine of patch
+  15, and formats the result. Whatever isn't certain is refused with `<error: reason>`.
+- `service/dap_server_calls.cpp`: a failed expression is remembered per breakpoint until an edit, a new session or a module load, plain
+  ones with an unknown name too. Console lines: "looking for X in every module" before a slow search, and "N breakpoint hits passed
+  while a function call ran", at most one a second. One 5 s limit for all calls of a line.
+
+**Found while building it.**
+
+- **A bare member name is slow in the evaluator:** 50 ms on the test program, about 1 s in the editor (`{CursorRadius}`: 1 line a
+  second; `{this->CursorRadius}`: 7, which is the background editor's own pace). v1 writes `this->` itself inside call expressions. Plain
+  logpoints still have the cost, so write `{this->Health}`. Doing it for plain ones too is a cheap follow-up, not planned yet.
+- The evaluator gives an address for structs but not for a number or pointer; `&(name)` gives it.
+- In optimized code a plain logpoint prints nothing at all for a variable that is gone (old behavior). Calls say "isn't available here".
+- `D::W()` hides `Base::W(int)`, as in C++, so `Obj->W(5)` is refused.
+- A matching function in an imported module that isn't exported is called too. That is safe: it's the same address.
+
+**Results on the test program** (`tools/unreal/call-engine-probe/names.py`, built with `/Ob0`):
+
+- 103 of 103 values, 34 of 34 refusals, names in a namespace, a constructor (pure virtual refused) and `/O2` code, one crash then
+  disabled, the 5 s limit per line, a mismatched PDB, a function patched the way Live Coding does it: all pass.
+- 74 expressions without a call print the same text with the old and the new adapter, in the same process.
+- `calltest.py`: values, nine (the ninth outstanding call is refused), notice, crash, limit, pause, plain, other_break, edit, detach,
+  never, and stress seed 2 (163 pauses) pass. Unit tests with System32's dbgeng: 148 of 148.
+- The hex enum format came after those runs; `values` and the editor run below are from after it. The crash log and the interrupt change
+  came last: **only the edit stress has run with them**, no unit tests.
+
+**Editor, one run on a Slate line** (`edtest.py names`, PASS): `GetCursorRadius()`, `GetDragTriggerDistance()` and `IsTicking()` equal the
+fields they read; `GetUserIndexForController(3)` is 3; first result after 0.15-0.3 s; unknown names in a call are refused at once; an
+unknown plain name costs 12 s once, announced, then nothing. The editor was healthy after the detach and closed normally.
+
+**Not tested.**
+
+- Anything in the game module: `GetKind()`, its comparison, the "inlined here" message on the real `IsValid()`.
+  `tools/unreal/gamecode.py` is written for that and **has never run**. It starts an editor with `-waitforattach`, runs two of the project's
+  automation tests, and puts logpoints in `DS_SwarmQueries::QueryBox` and `DoBoundsOverlap`.
+- The cost per hit in the editor. `edtest.py names_cost` prints 0.00 ms for everything, so its measurement is wrong: it has to time from a
+  logpoint just before line 1631 to the one on it.
+- The four older editor scenarios (`log_then_break`, `mt_condition`, `pause_while_logging`, `calls*`) with this build.
+- Live Coding for real, and a second PC building with the DIA copy step.
+
+**Next action.** `git switch wip/logpoint-calls`, run `build.cmd`, rerun `names.py`, `calltest.py` and the unit tests. Then run
+`gamecode.py` (outer timeout 12 min or more; it closes its editor), fix `names_cost`, and run the older scenarios. After that:
+`debugging-guide.md` (what can be called, what is refused, and that a call runs real code with its side effects on every hit), the fork's
+docs (patch 16, `msdia140.dll` in the portable build), merge, report.
+
+### The adapter crash under fast breakpoint edits (2026-12-15, fix on the branch, not released)
+
+**Seen.** The adapter exits with `0xC0000005` after 1000 or more breakpoint edits a few ms apart, and the target dies with it. **Not caused by
+v1:** the released code crashed in 3 of 8 runs of 1500 edits, the v1 build in 3 of 8, then 1 of 6 and 2 of 14. Never seen in normal use.
+
+**Where.** A null read in `dbgeng.dll+0x6f37e`, inside `WaitForEvent`, called from the normal wait loop. The two stacks that were captured are
+the same. The last log line is always `interrupt N sent`, about 1 ms after the target was resumed.
+
+**Likely cause.** `SetInterrupt` from the request thread arrives while `WaitForEvent` is still starting. Not proven: dbgeng wasn't disassembled.
+
+**Fix on the branch.** `interrupt()` waits until `WaitForEvent` has run for 5 ms. After it: 19 runs, 28,500 edits, no crash, and one resent
+interrupt. Before it, runs often needed one or two, so the lost interrupts of patch 14 may have the same cause.
+
+**Still unexplained.**
+
+- 3 of those 19 runs failed the last check: the logpoint set after the 1500 edits gave fewer than 2 lines in 8 s. One run before the fix did too.
+- Once, `SetInterrupt` returned `0x8000FFFF`; the edit failed and a stray stop followed. `interrupt()` now tries again for 200 ms. That retry
+  has never been seen to run.
+
+**Ruled out.** The call code (no calls were made, and the stack has none), a refused interrupt, memory (the adapter was small).
+
+**Reproduce.** On the branch: build `tools/unreal/call-engine-probe/build.cmd`, then `python -I -X utf8 edits.py x 14` (`DAPDBGENG` picks another
+adapter). A crashing adapter now logs `[crash]` lines and writes `%TEMP%\dap-dbgeng-<pid>.dmp`; `tools/unreal/crash_names.py` adds function names
+from the map file of the same build.
+
 ## Function calls: process log
 
 Kept by the planner session (neovim-planner); the programmer session (neovim-programmer) writes code and tests.
@@ -812,8 +906,13 @@ user; the rest the planner decides and logs here.
 | 2026-12-15 | 3 | **Decision (planner):** a failing logpoint expression costs ~2 s per hit (old behavior). Step 3 must cache the failure per expression, since an uncallable function would hit it every time |
 | 2026-12-15 | 2 | **Done** (fork `238cee1`, notes `ea89f90`, patch 15), ~25 min of tests. Engine runs functions from a test hook (`DAPDBGENG_TEST_CALLS`). Test program: all scenarios pass, stress 334/334 pauses, 489/489 left-running calls restored, no corrupt registers. Editor: `FMemory::Malloc` and `UE_LOG` calls work, four regression scenarios pass. Skipped unit tests need SDK dbgeng; with System32's, 141/141. Accepted by the planner |
 | 2026-12-15 | 3+4 | **Decision (planner):** parsing and scalar results planned and built as one piece; a parsed call is useless without its result. Logpoints only. Research and plan assigned, incl. a table of which of the user's four calls have a callable copy in DarkSwarm. Must refuse: ambiguous functions, struct-by-value returns, null `this`. Test budget 30 min. Skipped hits during a call get a console notice, at most one per second |
+| 2026-12-15 | 3+4 | Plan received (research: "Finding and typing the function", notes `ca179f6`, probes fork `7633c79`). **Approved by the planner:** DIA for symbols, `msdia140.dll` copied by the build; v1 = the four call forms, chains, leading `!`, one comparison; one 5 s limit per log line. Added: refuse on a PDB mismatch or an unreliable object location; plain expressions must print exactly as before; an editor test on a method that reads its object. Missed by the plan: the user's original call is their own `FDS_DamageTarget::IsValid()`, not `IsValid(UObject*)`; to be checked first and used as the acceptance test. Step 5 is needed for `TArray::Num` and `IsValid(UObject*)`, not for `FVector::IsZero` |
+| 2026-12-15 | 3+4 | Programmer: the user's `FDS_DamageTarget::IsValid()` has no copy to call; Unreal builds DebugGame with `/Od /Ob2`, so inline functions are still inlined. `GetKind()`, which it wraps, has one: it's now the acceptance test. Options: (A) `bUseInlining=false` in the user's own UBT config (`/Ob0`, full rebuild, untested on the installed engine), (B) `#pragma inline_depth(0)` in the project, (C) step 5 rules. **Asked the user;** planner recommends changing nothing now and trying A before step 5. v1 continues |
+| 2026-12-15 | 5 | **Decision (user):** inlining stays on in their builds; they rely on it to speed up slow iteration loops. Build options A and B are dropped. Step 5 is field-reading rules, `TArray::Num()` and `IsValid(UObject*)` first, after v1 is accepted |
+| 2026-12-15 | 3+4 | v1 works on the test program (103/103 values, 34 refusals, 74 call-free expressions unchanged). The adapter exited once under 1200+ back-to-back edits. **User asked for a time cap;** planner set 30 min, then record it as an open issue with crash capture and move on to the editor test |
+| 2026-12-15 | — | **User: stop the adapter-exit hunt and pause all work.** v1 isn't accepted: editor test, guide and release are still to do. Programmer records its state and parks unfinished code on a separate branch |
 
-### Resume here (written 2026-12-15, before the end-of-day shutdown)
+### Resume here (written 2026-12-15, work paused by the user)
 
 **How the work is organised.** Two Claude Desktop sessions, both in `~/AppData/Local/nvim`:
 
@@ -821,29 +920,32 @@ user; the rest the planner decides and logs here.
 - **neovim-programmer** writes code, runs tests, records findings in these notes, and commits/pushes both repos (fork `unreal-fixes` → remote `mine`; config `main`).
 - Every decision goes from the programmer to the planner. The planner decides the small ones and asks the user about the important ones (with a push).
 - Each step runs: research (sources recorded) → plan sent to the planner → approve/adjust → implement (unit tests pass) → 20–30 min test budget set by the planner → report → results in these notes → no test editor or adapter left running.
-- Tests run like the user works: breakpoints, steps, Step Out, edits while running, pause, several threads, detach. Python harness `tools/unreal/edtest.py`: one adapter per scenario, every DAP message logged, the run stops if the editor freezes.
+- Docs are written before any pause, without the user asking.
+- Tests stay at a scale the user could reach in a working day (user, 2026-12-15: tens of thousands of breakpoint edits is unrealistic). A fault seen only far beyond that is noted as an open issue, not chased.
 
-**State at shutdown.**
+**State.**
 
-- Root cause 26 / conditions: done (fork `f853793`).
-- D1 (late hits on removed breakpoints and extra engine break-ins, which caused the stray stops and the editor death): plan approved, implemented and under its 20-min test at the time of writing. Its report gets its own row above. If that row is missing, the test didn't finish: start tomorrow by asking the programmer for the D1 state.
-- D2 (step dropped by a skipped hit): deferred until after step 2.
+- Finished and pushed: conditions (26), D1 (`89b76aa`), the call engine (step 2, `238cee1`, test hook only).
+- Steps 3+4 (v1, typed calls in logpoints): plan approved. Written and passing on the test program (103/103 values, 34 refusals, 74 call-free expressions unchanged). **Not tested in the editor, not released, not accepted.** The programmer's own section says where the code is parked.
+- Adapter exit seen once under 1200+ back-to-back breakpoint edits: cause unknown as of the planner's last report. The user doesn't want more time spent on it now.
 
 **Next, in order.**
 
-1. If D1 failed, redo it.
-2. Step 2, the call engine (design: "Design for function calls in logpoints", step 2). Planner sends it to the programmer with a test budget of 25–30 min. It's the riskiest step: it freezes threads and runs code in the editor.
-3. Step 3, parse and resolve.
-4. Step 4, scalar return values.
-5. Step 5, field-reading rewrites for `IsValid()`, `Num()`, `IsZero()`.
-6. D2: finish a step after a skip, reusing step 2's run-to-return machinery.
-7. Logpoint output marked by the adapter: file and line on the DAP output event, so the Logpoints tab in `dap.lua`
-   can drop its `$LP$ ` prefix and its message matching. Only after function calls are fully built and tested.
+1. Finish v1. The adapter exit goes to open issues unless it shows up in normal use. Then the editor test (30 min budget), `debugging-guide.md`, release, report.
+   Acceptance on the real build: `{Request.Target.GetKind()}` prints None/Actor/Crawler; `{Request.Target.GetKind() != EDS_DamageTargetKind::None}` prints true/false; `{Request.Target.IsValid()}` prints the "is inlined here" message; one method that reads its object matches the field read directly.
+2. Step 5, field-reading rules: `TArray::Num()` and `IsValid(UObject*)` first. `FVector::IsZero()` has a callable copy and needs no rule.
+3. D2: finish a step after a skipped hit, reusing step 2's run-to-return machinery.
+4. Logpoint output marked by the adapter: file and line on the DAP output event, so the Logpoints tab in `dap.lua`
+   can drop its `$LP$ ` prefix and its message matching.
 
-The user's target calls are `IsValid()`, `Num()`, `IsZero()` and `GetNumCrawlers()`.
+**User decisions that still hold.** Function calls come before everything else. A call is given 5 s, then left running, no force rewind. Inlining stays on in their builds: no `bUseInlining=false`, no `inline_depth` pragma.
 
 ## Open issues
 
+- **The adapter can crash when breakpoints are edited many times within milliseconds** (about 1 in 5000 edits, the released build too). The
+  target dies with it. A fix is on `wip/logpoint-calls`, see "The adapter crash under fast breakpoint edits".
+- **After such a burst a new logpoint sometimes stays silent** (seen in 4 runs of the branch builds; the released build passed its 5 complete runs). Cause unknown.
+- **`{Member}` without `this->` costs about 1 s per hit in the editor.** Write `{this->Member}`.
 - **An interrupt sometimes gets lost in dbgeng** (2 of 880 in the final `latehit.py` run); cause unknown, recovered after 0.5 s by patch 14.
 - **A failing logpoint expression costs about 2 s per hit** (a misspelled name in a watch: 23 s) and nearly stops the editor (`{$TID}` on `SleepNoStats`: 4 lines and 0-1 frames in 8 s; without it 2263 lines, 24 frames).
 - **A `__debugbreak` is sometimes reported twice** (1 in ~70, 2 ms apart); a second continue clears it. No work planned.

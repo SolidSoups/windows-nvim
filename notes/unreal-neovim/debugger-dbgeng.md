@@ -168,6 +168,160 @@ breakpoint in it, or a name looked up in it. LLDB opened all 1,000+ PDBs on atta
    - `dap_server.cpp` `frame_message` and `dap_trace_recorder.cpp`: `dump` with `error_handler_t::replace`, so any
      other engine string that isn't UTF-8 (symbol names, command output) becomes U+FFFD instead of ending the adapter.
    - Test `FrameMessage.ReplacesInvalidUtf8InsteadOfThrowing` in `tests/dap/dap_server_tests.cpp`.
+11. **Logpoints out of the Breakpoint callback** (2026-12-14, step 1 of the function-call design below):
+   - `try_auto_continue_conditional_breakpoint_hit` no longer formats the message or sends `g` for a logpoint: it
+     stores `pending_logpoint_id_`, sets `skip_next_break_hit_event_`, and the callback returns BREAK as usual.
+   - `wait_for_session_event_loop` (`dap_server_session_events.cpp`) calls `try_log_pending_logpoint_and_resume` after
+     each `WaitForEvent`: it clears the skip flag, formats and sends the line, `reset_suspended_state`, `continue_`.
+   - It **always** resumes, even when a pause or a breakpoint update arrived during the hit. A first version took the
+     logpoint's break as theirs; their interrupt's own break-in thread then raised `0x80000003` later, as a stray
+     "Paused on exception 0x80000003" or after detach (killing the target). Measured, then removed.
+   - The stop-reporting body of `on_break_hit` moved into `report_break_stop()` (no behavior change).
+   - Conditions and hit counts still evaluate in the callback (root cause 26 work).
+   - Same day, `8a213cf`: `request_interrupt()` lets a pause/update claim a silent stop (see the editor test below).
+12. **Conditions and hit counts out of the callback too; `??` fallback** (2026-12-15, root cause 26 work):
+   - The Breakpoint callback (`try_auto_continue_conditional_breakpoint_hit`) only records any hit with a condition, hit
+     condition or log message (`pending_hit_id_`, silent-stop window) and lets the engine break. No evaluation and no
+     `g` inside the callback any more.
+   - `try_handle_pending_hit_and_resume` (wait loop): condition → hit count (counts only passed hits) → log or stop
+     (Visual Studio's order). A stop becomes an ordinary "Paused on breakpoint N." (`set_pending_stopped_event` +
+     `report_break_stop`); a skip resumes with `continue_()` unless a pause/update claimed the stop.
+   - `try_evaluate_conditional_breakpoint`: `dx (cond)` first; if no true/false, `?? (cond)` (C++ evaluator), which
+     compares an enum with a number where `dx` doesn't (`TickType == 99` broke every hit, editor run 2).
+   - `auto_continue_after_hit` removed (no callers).
+
+### Root cause 26 work (2026-12-14/15): a skipped hit drops a step in progress
+
+**Found, deterministic.** `fn.exe` (scratchpad `fn/stepcond.py`): stop on `Work(t);` (line 32), step over it, with a
+breakpoint inside `Work` (line 21) that the adapter skips. Expected "Step completed" at 33.
+
+| Inner breakpoint | Old adapter (`g` in the callback) | Note |
+|---|---|---|
+| none | Step completed @33 | correct |
+| condition false / logpoint / hit count not reached | **Paused on breakpoint @32 (next loop)**, 6/6 | the step is dropped, the program runs freely |
+| condition true | Paused on breakpoint @21 | correct |
+
+Microsoft's `gc` docs: `g` always resumes freely, even when stepping; `gc` resumes "in the same fashion" the
+breakpoint was reached. Matches the user's crash pattern (conditional breakpoint stop, then Step Out).
+
+**WinDbg's own `cdb` (WinDbg 1.2612, launched and attached):** breakpoint command `gc` → step ends at 33 (correct);
+`bp /w "cond"` → 33 (correct); command `g` → 32 (dropped); plain → 21 (stops).
+
+**Tried inside the adapter, none fixed it:**
+
+| Resume method for a skipped hit | Step over result |
+|---|---|
+| `g` from the wait loop (after a full break) | dropped (@32) |
+| `gc` from the wait loop | continues but ends **inside the callee** (@22): `gc` repeats a line step from where the hit was |
+| callback returns `DEBUG_STATUS_GO`, no command | dropped (@32); also all 3 logpoint edits on `target_mt` timed out (20 s), against 0.01 s with the wait-loop design. Rejected |
+| `gc` executed inside the callback, return `NO_CHANGE` | inconsistent: dropped, or ended at @21 |
+| engine breakpoint command `gc` (`bu loc "gc"`), callback returns `NO_CHANGE` to skip / `BREAK` to stop | stops at @21 reported as "Step completed" (`.lastevent`: "Hit breakpoint 1"). The command runs (`.echo` in it printed) but the engine still broke. Rejected: it makes a false condition *stop* during a step |
+
+Same results on the System32 engine and WinDbg 1.2612's engine through the adapter, so the difference from `cdb` is
+in the adapter, not the engine version. Not yet explained: why the breakpoint's own `gc` command keeps the step under
+`cdb` but not under the adapter (candidates: our event callbacks' return values or `ChangeEngineState`
+handling interfering with the engine's step state). Next idea, untested: track the user's step in the adapter and,
+on a skipped hit inside a deeper frame, finish it ourselves (run to the step frame's return address, then re-issue
+the original step), or use `bp /w` for pure conditions.
+
+Kept for now (patch 12): everything decided in the wait loop and resumed with `g`, so the step gap is unchanged from
+before, but there's no command inside the callback and edits/pauses stay robust.
+
+`target_mt` with patch 12: conditions 6 runs, logpoints 4 runs: no `CORRUPT` (no thread resumed one byte past a
+breakpoint); logpoint edits 0.01 s; dead after detach in 5 of 10 (the multi-thread late-hit family, also seen in
+every earlier version: 3/12 old, 2/8 patch 11).
+
+**Disconnect hang (found 2026-12-15, fixed same build):** disconnect, and the adapter's destructor, still called
+`session.interrupt()` directly. A disconnect during a slow hit decision (a logpoint whose `{expr}` fails takes ~4 s
+per hit) was lost; the adapter sat at 0 % CPU with no reply. Both now call `request_interrupt()` (claims the stop).
+The wait loop also holds `silent_stop_gate_` through `continue_()`, so an interrupt that misses the claim lands on a
+target already set to run. After the fix the same disconnect answered in 4.3 s.
+
+**Editor test, patch 12 (2026-12-15, editor pid 2052, `edtest.py`, ~20 min, 3 runs):**
+
+| Scenario | Result |
+|---|---|
+| cond_true_rip: true condition, 10 stops, rip at breakpoint, Step Out every 3rd | PASS |
+| cond_false_run: `TickType == 99` for 15 s, then made true while running | PASS: no stops, then stopped at once (fallback works) |
+| hit_count: 25, then `% 10` × 6 | PASS |
+| step_over_skipped: step over `TickTime()` with a false condition inside | known gap seen: ended "breakpoint" at 1655 (next frame), not step at 1658 |
+| condition_and_log: false condition at 1631 + logpoint at 1648 | stops correct; logpoint `{TickType}` fails at 1648 (optimized out) so 2 lines/10 s; disconnect hang above, fixed |
+| log_then_break, step_out_near_log, edit_while_running, slow_eval_edits, pause_while_logging, multithread_log, detach_while_logging, log_hot | PASS (all twice or more) |
+| mt_condition: false condition on SleepNoStats (many threads), pause ×2, clear while running | **FAIL 3/3**: stray "Paused on exception 0x80000003" after clearing (two `Break instruction exception` events from engine break-in threads right after the update's `setBreakpoints`). Third run: **editor died after detach** (exit 0x3, no crash in its log). multithread_log (same line, logpoint) passed 3/3 |
+
+Lessons from the run:
+- First run used conditions at 1640: that stop is inside inlined `GetDeltaTime`, where `TickType` is optimized out
+  ("Unable to read memory at <Unavailable>"). A condition that can't be evaluated stops by design, so 1640 made a
+  "true condition" pass by accident. Conditions moved to 1631.
+- In this engine build, `TickType` reads at 1631 but not at 1648.
+
+**Why the editor died (crash report `Saved/Crashes/UECC-Windows-AFB845F1…_0000`, read 2026-12-15):** unhandled
+`0x80000003` on thread "FAsyncWriter_DarkSwarm" at `UnrealEditor_Core!FWindowsPlatformProcess::SleepNoStats+0`, the
+mt_condition breakpoint's address. The dump shows the original byte (`0f`) there, so the thread hit our `int3`, the
+event was still queued when the adapter removed the breakpoint and detached, and it was delivered with no debugger.
+Unreal's crash handler then exited with code 3. This is the late-hit family, not an engine break-in thread. Stray stops
+in the scenario logs come from many threads, the GameThread (`1634`) included, so most are late hits too (the logs
+have no addresses to split them).
+
+**Stray int3 classification, step 1 (2026-12-15, logging only, `target_i3.exe` = target_mt plus a worker that runs
+`__debugbreak()` when `debugbreak.flag` appears; scratchpad `i3/i3test.py`).** The adapter logs one line per
+first-chance `0x80000003` that dbgeng sends to the Exception callback (live breakpoints come as Breakpoint events):
+`int3 <kind> tid at rip± byte live adapter_bp ret stop_wanted interrupts_sent -> stop|continue`.
+
+| Kind (`util/stray_break.h`) | Seen in 6 runs | RIP vs address | How it's recognized |
+|---|---|---|---|
+| late-hit | 7 (only in runs that cleared a logpoint while 4 threads hit it) | +0 | address in the adapter's set of breakpoint addresses, not live, byte is the original (`0x48`) |
+| engine-break-in | 1 per attach (`interrupts_sent=0`), 1 per pause/update (`stop_wanted=true`) | +0 | at `ntdll!DbgBreakPoint`, return address `ntdll!DbgUiRemoteBreakin` |
+| user-int3 | 1 per `__debugbreak` | +0 | anything else; stopped at `BreakWorker` line 55, Continue printed `AFTER_DEBUGBREAK` |
+
+- RIP equals the int3 address for all three, so continuing a late hit as handled reruns the original instruction. No
+  RIP rewind needed.
+- No *extra* engine break-ins showed up on target_i3: every one had a pause/update waiting, except the attach's own.
+  The attach break-in arrives before anything is "waiting", so `stop_wanted_` must start true and clear on the
+  first reported stop, or the swallow rule eats "Paused after attach".
+- Break-in rule chosen: the planner's simple rule (swallow a `DbgUiRemoteBreakin` break-in only while no stop is
+  wanted), not interrupt counting. Counting isn't needed: no extras were seen, and the simple rule has no state
+  to drift.
+
+13. **Stray int3 handling and detach drain** (2026-12-15, D1, patch 13):
+   - `util/stray_break.h`: pure `classify_int3` / `should_swallow_int3` (8 unit tests). Late hit → continue handled.
+     Engine break-in → continue only when no stop is wanted. User int3 and live breakpoints → stop.
+   - `debugger_session::handle_stray_int3` (Exception callback, user mode, first-chance `0x80000003`) gathers the
+     facts and logs the `int3 …` line, always at info level. The set of breakpoint addresses fills from
+     `get_breakpoint_states`, the Breakpoint callback, and before every `bc`.
+   - `stop_wanted_` (dap_server): set when `request_interrupt` really sends `SetInterrupt`, cleared on any reported
+     stop. The first engine break-in of a session (the attach's) always stops. Setting `stop_wanted_` at wiring
+     time was tried first: something reported a stop before the attach break-in, cleared it, and the attach never
+     stopped (adapter hung, harness timed out).
+   - `drain_late_hits_before_detach` (`debugger_session_command.cpp`), after `bc *`: `g` +
+     `WaitForEvent(200 ms)` until a quiet 200 ms (2 s cap). Every stop during the drain is logged and continued.
+     Then `DetachProcesses` on the running target. Versions tried on target_i3:
+
+     | Drain version | target_i3 alive after detach |
+     |---|---|
+     | `g` 200 ms, then a second `SetInterrupt` to detach stopped | 7/7, but the break-in never arrived ("gave up after 2 s", +2 s per detach) |
+     | `g` 200 ms, detach at any stop | **3/6 dead `0x80000003`**: a real `__debugbreak` firing at detach, or the disconnect's own break-in, stopped the drain and was left pending |
+     | `g` 200 ms, continue every stop until quiet (kept) | **9/9 alive**, incl. 3 with a `__debugbreak` firing during detach (`AFTER_DEBUGBREAK` printed) |
+
+   - Decision (planner left it to me): a real user int3 during the drain is continued, not detached at, because
+     detaching at it killed the target. The `detach drain:` log line records it.
+
+**D1 tests (2026-12-15):**
+- Unit tests 119/119.
+- target_i3, 9 runs of the kept build: late hits continued 9×, user `__debugbreak` stopped every time (`BreakWorker`
+  line 55) and Continue worked, pause overlapping the int3 → the int3 stop (once the pause request itself failed,
+  as the target was already stopped), no CORRUPT, alive 10 s after every detach.
+- Editor (pid 8644, DebugGame), 10 s check after each detach: mt_condition 3/3 PASS (last with a 15 s check), no
+  stray stops (was 3/3 FAIL + an editor death). cond_true_rip, cond_false_run, hit_count, log_then_break,
+  detach_while_logging, multithread_log, pause_while_logging all PASS, editor responding after every detach.
+- The editor runs logged no late hits (only wanted engine break-ins, 1 per attach/pause/update). So the editor proves
+  survival and no regression; the late-hit path itself is proven on target_i3.
+- Cost: each detach that had breakpoints takes ≥ 200 ms more.
+
+**Open, for the planner:** stray engine break-ins after a breakpoint update with many threads hitting a conditional
+breakpoint, which can kill the editor after detach. Candidate fix: count interrupts the adapter sent; an
+`0x80000003` in `ntdll!DbgBreakPoint` on a break-in thread with no interrupt outstanding is continued silently
+(`gh`), and detach waits until outstanding break-ins have drained.
 
 ## Neovim integration (2026-12-13)
 
@@ -310,6 +464,205 @@ Testing gotchas from this round:
   fails with "The debuggee is already running." Scripts built on it must wait for the first stop instead of
   sending `continue` (cost me two false "no stop" runs on 2026-12-13). Fixed in the fork's copy.
 - In bash, start headless Neovim directly; `Start-Process -ArgumentList` splits `luafile <path>` into two args.
+
+## Function calls in conditions, logpoints and watches (2026-12-14, not supported yet)
+
+User request: conditions and logpoints that call functions (`IsValid()`, `GetName()`). Probed with a small program
+(scratchpad `fn/fn.cpp`: free function `Twice(int)`, members `IsAlive()`, `Scaled(int)`, virtual `GetName()`;
+`probe.py` / `call.py`), System32 `dbgeng.dll` 10.0.26100.1 (dated 2024-04-01), adapter after patch 10:
+
+| Try | Result |
+|---|---|
+| watch / logpoint path (data model evaluator) `t.IsAlive()`, `t.Scaled(2)`, `t.GetName()` | error |
+| same path `Twice(4)` | **"succeeds" with the function's address**: the call is silently dropped. A condition `Twice(4) == 8` would compare an address. Should be an error |
+| `dx t.IsAlive()`, `dx t.Scaled(3)` | "Unspecified error (0x80004005)" |
+| `dx Twice(4)`, `dx t.GetName()` | "Object on left side of a call operation is not callable" |
+| `.call fn!Twice(4)` | "Thread is set up for call, 'g' will execute". The adapter's `continue` then reported no stop; `rax` afterwards `0x4c`, not 8: the return break isn't handled |
+| `.call fn!Thing::IsAlive(&t)` | rejected |
+| data-model methods: `Count()`, `Where(m => …)`, `@$curthread.ToDisplayString()` | work |
+| `dx t.Health.ToDisplayString() == "75"` | `true` (works on ints) |
+| `ToDisplayString()` on a struct / `wchar_t*` | "Unable to bind name" / "Unspecified error". Untested on natvis'd Unreal types (`FString`, `FName`) |
+
+Conclusions: this engine's data model does not run target code. Real calls need func-eval in the adapter (set up
+the call frame, run only the stopped thread to a return breakpoint with a timeout, read `rax`/`xmm0`, restore the
+context), the way Visual Studio does it. Limits even then: Unreal's `FORCEINLINE` helpers (`IsValid`, `GetFName`,
+`GetName`) have no out-of-line copy to call in optimized engine modules, and a call that takes a lock another
+(frozen) thread holds deadlocks. No newer dbgeng (WinDbg app or Windows SDK debuggers) is installed here to check
+whether newer data-model builds call functions.
+
+**Newer engine checked, same answer (2026-12-14).** Installed WinDbg 1.2612.1001.0 (`winget install
+Microsoft.WinDbg`, 1.23 GB; engine at `C:/Program Files/WindowsApps/Microsoft.WinDbg_1.2612.1001.0_x64__8wekyb3d8bbwe/amd64/dbgeng.dll`,
+10.0.29708.1000). Through the adapter (`dbgengPath` → that dll, scratchpad `fn/engine_probe.py`) every row above is
+identical, including `Twice(4)` returning the address. WinDbg's own `cdb.exe` from the same package, run straight on
+`fn.exe` with no adapter: `dx t.IsAlive()` / `dx t.Scaled(3)` "Unspecified error", `dx Twice(4)` / `dx t.GetName()`
+"not callable", `?? t.IsAlive()` "Type is not struct/class/union for operator". Microsoft's `dx` and data-model docs
+never mention calling target code. So no dbgeng build calls functions; only func-eval written in the adapter will.
+The adapter attaches and evaluates fine on the new engine, so it's a drop-in if we ever want it.
+
+### How Visual Studio and LLDB call functions (research, 2026-12-14)
+
+Visual Studio's native call setup is closed source; its docs cover behavior only. LLDB's is open source.
+
+| Topic | Visual Studio (docs) | LLDB (source) |
+|---|---|---|
+| Timeout | Watch window: aborts after 10 s, program then "in an unknown state" (C++ blog, VS2015). Immediate window: none | not in `ThreadPlanCallFunction.cpp` (expression layer) |
+| Threads | only the evaluating thread runs. VS2015+: Wait Chain Traversal spots a call blocked on another thread, then lets all threads run ("thread slipping") until it returns; breakpoints/exceptions on slipping threads are ignored | `stop_other_threads` option |
+| Breakpoints/exceptions inside the call | doesn't break while evaluating a condition or a watch (VS2008 page) | `ignore_breakpoints`; exception → plan fails, registers restored (`unwind_on_error`) |
+| Return address | not documented | the target's **entry point** (`GetEntryPointAddress`), run-to-address there |
+| Stack (`ABIWindows_x86_64::PrepareTrivialCall`) | not documented | `rsp &= ~0xF`, push return address, args in rcx/rdx/r8/r9 (integers only, ≤4). **No 32-byte home space reserved**: the callee may write its home space over the stopped frame. Red zone 0 |
+| Result | — | rax (ints, pointers, small aggregates), xmm0 (float/double), rax = address for big structs |
+| Registers | — | `CheckpointThreadState` before, `RestoreRegisterStateFromCheckpoint` after (success or failure) |
+| Never called | constructors, destructors, `new`/`delete`, conversion operators to class types, inlined functions with no out-of-line copy | — |
+| Safe built-ins (no target code) | `strlen`, `wcslen`, `strcmp`, `wcscmp`, `_stricmp`, `strstr`, `wcsstr`, `memchr`, `GetLastError`, `TlsGetValue`, … ("debugger intrinsic functions"; also work on dumps) | — |
+
+Sources: devblogs.microsoft.com/cppblog/c-debugging-improvements-in-visual-studio-14, learn.microsoft.com
+visualstudio/debugger/expressions-in-the-debugger, the VS2008 page ms171381 "Breaking During Function Evaluation",
+llvm-project `lldb/source/Plugins/ABI/X86/ABIWindows_x86_64.cpp` and `lldb/source/Target/ThreadPlanCallFunction.cpp`.
+
+### Design for function calls in logpoints (proposed 2026-12-14, not built)
+
+User decision: logpoints first; conditions wait until root cause 26 is fixed.
+
+**Catch found while reading the code:** logpoints are evaluated in the same place as conditions:
+`try_auto_continue_conditional_breakpoint_hit` (`dap_server.cpp:988`) formats the message and calls
+`auto_continue_after_hit` (`session.continue_()`) from inside dbgeng's Breakpoint callback. A call has to run the
+target, which can't happen inside that callback. So logpoints with calls need the change root cause 26 needs anyway:
+the callback returns "break", the wait loop gets a silent stop, the adapter evaluates (and calls), then resumes, and
+the client never sees the stop.
+
+1. **Move logpoint evaluation out of the callback** (all logpoints, not just ones with calls; conditions stay where
+   they are). Measure on `fn.exe`, `target_mt.exe` and the test editor: the rip after resume, the stale-trap check
+   from `skiptest_mt.py`, and logpoint throughput (now 31 lines in 5 s).
+2. **Call engine** on the hit thread, after the Windows x64 calling convention:
+   - save the full context (`IDebugAdvanced::GetThreadContext`);
+   - `rsp = (rsp - 256) & ~0xF`, reserve 32 bytes of home space (LLDB doesn't, see above), push the return address so
+     rsp is 8 mod 16 at entry; `this` and args in rcx, rdx, r8, r9; rip = the function;
+   - return address = the main module's entry point (as LLDB does), with a thread-specific one-shot breakpoint there;
+   - freeze every other thread, go, wait for that breakpoint;
+   - read rax (bool, ints, pointers) or xmm0 (float, double); restore the context, thaw, remove the breakpoint.
+   - Exception or breakpoint inside the call: abort, restore, print `<call failed: …>` in the line (VS doesn't break
+     in conditions/watches either).
+   - Timeout 500 ms (logpoints fire often; VS uses 10 s for watches). On timeout, ask Wait Chain Traversal
+     (`GetThreadWaitChain`) whether it's blocked on a frozen thread's lock; if so, thaw all threads (VS's slipping) up to
+     10 s total; otherwise abort and say so. An aborted call can leave a lock taken.
+3. **Parse and resolve** `{obj.Method(args)}`, `{ptr->Method(args)}`, `{Func(args)}`, `{Class::Static(args)}`. Args:
+   literals or expressions the evaluator already handles. Find the out-of-line copy by symbol
+   (`module!Class::Method`), using the object's runtime type from the data model so virtual calls dispatch like C++.
+   No symbol → "`Num` is inlined here, not callable". Overloads: pick by argument count, else error.
+4. **Results v1:** scalars only (bool, ints, enums, pointers, float, double). Class returned by value (`FString
+   GetName()`) waits: it needs hidden-pointer return space, and its destructor would never run, so every hit leaks.
+5. **Later, separate:** an Unreal rewrite table for inlined helpers that reads fields instead of calling (`Num()` →
+   `ArrayNum`, `IsZero()` → X/Y/Z == 0, `IsValid(p)` → null + flags check).
+
+**Step 1 built and measured (2026-12-14, patch 11).** Unit/integration tests: 111 pass. Harness: scratchpad
+`lp/logtest.py` on `target_mt.exe` (four threads through one line every ~1 ms; it exits with `CORRUPT` if a thread
+resumes one byte past the breakpoint). Logpoint `LP amount={r.Amount} dirx={r.Dir.x}` on the `Single(...)` line.
+Scenarios: `log` (5 s), `log_pause` (pause, continue), `log_update` (replace the logpoint three times while it
+fires), `log_and_bp` (a plain breakpoint on another line, stop, remove it, continue); each ends by clearing all
+breakpoints while running and detaching. Old = `b164669` built in a scratch worktree.
+
+| | Old adapter (12 runs) | New, final version (8 runs) |
+|---|---|---|
+| Lines per 5 s | 1003–1098 | 949–1083 |
+| `CORRUPT` (skipped byte) | 0 | 0 |
+| Pause, continue, updates | pause reported as "Paused on exception 0x80000003"; one update **hung 20 s and failed** | pause reported as "Execution paused."; updates 0.01–0.02 s |
+| Stray stops | 0 | 1 (`log_and_bp`: "Paused on exception 0x80000003" right after removing the plain breakpoint and continuing) |
+| Target dead after detach | 3 (`0x80000003` ×1, `0x80000004` ×2) | 2 (`0x80000003`) |
+
+Reading: no regression; both versions show the known multi-thread family (a thread that executed a breakpoint's int3
+before the breakpoint was removed gets its event delivered afterwards, as an unknown `0x80000003`; after detach it
+kills the target). Logpoints make it likelier only because they hit often. Fix candidate for the root-cause-26 work:
+remember the addresses of breakpoints removed in the last moments, and treat a first-chance `0x80000003` at one of
+them as a late hit: continue it handled (the original byte is back, the thread re-runs it). The first version of
+step 1 (stop on pause/update instead of resuming) was clearly worse: stray stops in 3 of 4 scenarios, dead after
+detach in 4 of 4.
+
+**Editor test, run 1 (2026-12-14 23:20, test editor pid 6888, harness scratchpad `edlp/edtest.py`, logs in
+`edlp/logs/<run>/`: `summary.log`, one `<scenario>.dap.jsonl` with every DAP message, adapter stderr).**
+`log_hot` (104 lines/15 s), `log_then_break` (bp added while logging, rip = bp address at both stops, step over ×3,
+in, out, continue, remove, logging resumes) and `step_out_near_log` (bp in `TickTime`, Step Out ×2) passed.
+**`edit_while_running` hung the adapter and froze the editor.** Trigger: a second logpoint `LP2 v1 {DeltaTime}` on
+`SlateApplication.cpp:1648`; `DeltaTime` doesn't resolve there (optimized engine module), each failed lookup takes
+~0.7 s and prints dbgeng's "unqualified symbol" banner as output (455 banners), so the editor sat in silent stops
+most of the time (1 frame / ~4 s). The next `setBreakpoints` while running called `SetInterrupt` during a silent
+stop: nothing was running to interrupt, the request was lost, the wait loop resumed, and
+`apply_breakpoint_update_while_running` waited in `join_wait_loop` forever (adapter spinning at 100 % of a core, no
+answer to setBreakpoints or disconnect). Fix (same day): `request_interrupt()` — during a silent stop (set in the
+Breakpoint callback, cleared by the wait loop under `silent_stop_gate_`) a pause or update claims the stop instead of
+calling `SetInterrupt`, and the wait loop hands it over (`report_break_stop`) instead of resuming. Harness lesson:
+"alive" isn't health; the first run kept testing the frozen editor (5 scenarios failed at attach because the stuck
+adapter still held it). The harness now stops when the window doesn't respond or CPU is flat, or an adapter won't
+exit after disconnect. Rescue wasn't attempted (logpoints armed on every-frame lines → root cause 16); test editor
+and stuck adapter ended, a new editor started (pid 10784).
+
+**Run 2 (23:34, fixed adapter, editor 10784): 8/9 pass, no hang, editor healthy after every scenario.**
+
+| Scenario | Result |
+|---|---|
+| `slow_eval_edits` (the hang's trigger: slow failing logpoint, 6 edits, 3 pauses, clear) | pass; pauses "Execution paused." at line 1648 (claimed silent stops); edits 3–4 s each |
+| `edit_while_running` (8 edits, add/remove a 2nd logpoint, logpoint → breakpoint → logpoint) | pass; latest message logged (`v8`); converted bp stopped at 1631; edits ~4 s while the bad `{DeltaTime}` logpoint existed |
+| `pause_while_logging` (5 × pause/continue) | pass; 10 lines/1.5 s after each continue |
+| `condition_and_log` (logpoint + `TickType == 99` on 1640) | **fail, not from this change**: stopped on the first hit = the condition errored (VS rule: error breaks). Likely `dx` comparing the enum with a number. Old in-callback path, untested further |
+| `multithread_log` (`SleepNoStats`, many threads, pause ×2, remove while running) | pass; only 4 lines/8 s (line hit rarely); `{$TID}` isn't supported (`<error: $TID>`) |
+| `detach_while_logging`, `log_hot` (92 lines/15 s), `log_then_break`, `step_out_near_log` | pass; rip = breakpoint address at every breakpoint stop |
+
+The ~4 s edits: each update waits behind the failing logpoint's 0.7 s evaluations; with only good logpoints edits
+take 0.01–0.03 s (run 1 edit 1, `target_mt` runs). Not covered: a game-module line in PIE (needs someone playing),
+data breakpoints, natvis-heavy logpoint values.
+
+Separate finding: a logpoint expression that fails costs ~0.7 s per hit and floods the console with the banner. Worth
+fixing (cache the failure per logpoint, or suppress engine output during logpoint evaluation).
+
+User's calls to support: `IsValid()`, `Num()`, `IsZero()`, `GetNumCrawlers()`. Only the last is likely callable
+(game module, DebugGame unoptimized); the other three are `FORCEINLINE` and need step 5.
+
+## Function calls: process log
+
+Kept by the planner session (neovim-planner); the programmer session (neovim-programmer) writes code and tests.
+Per step: dates, research sources, approved plan, test time given, results, and each decision with who made it.
+Process (set by the user 2026-12-14): research → plan approved by the planner → implement (unit tests pass) →
+20–30 min of user-like testing with full DAP logs → results recorded, no test editor or adapter left running.
+Important decisions (user-visible behavior, risk to the editor or the user's work, scope, hard to undo) go to the
+user; the rest the planner decides and logs here.
+
+| Date | Step | Entry |
+|---|---|---|
+| 2026-12-14 | 1 | Done before this log: logpoints evaluated outside the Breakpoint callback (patch 11), plus the silent-stop pause/edit fix. Results above ("Step 1 built and measured", editor runs 1–2) |
+| 2026-12-14 | 26 | In progress when the planner started: conditions/hit counts/logpoints out of the callback, skipped hits resume with `gc` (`g` dropped a step in progress, 6/6 on a test program), `??` fallback for conditions. Planner told the programmer to finish it, run a 30-min editor test, clean up, push, and report before step 2 |
+| 2026-12-15 | 26 | Report: fork `f853793`, notes `dbc0a1c`. Conditions/hit counts/logpoints decided in the wait loop; `??` fallback; disconnect hang fixed (`request_interrupt`). 111/111 unit tests. Editor test ~20 min (pid 2052): 13 scenarios pass; `step_over_skipped` shows the gap; **`mt_condition` failed 3/3** (stray `0x80000003` after clearing while running) and the editor died after the third detach (exit 0x3). Step drop on a skipped hit: unchanged from the old adapter (6/6), five fixes failed. Accepted by the planner |
+| 2026-12-15 | 26 | **Decision D1 (planner):** fix the stray break-ins before step 2: swallow only the adapter's own engine break-ins (DbgUiRemoteBreakin threads while an interrupt is outstanding), never a user int3 (`ensure()`/`check()`); detach drains outstanding break-ins (≈2 s cap); find the cause of the editor's exit 0x3. Plan to the planner first; 20 min test incl. `mt_condition` ×3 and a real int3 still stopping |
+| 2026-12-15 | 26 | **Decision D2 (planner):** the step dropped by a skipped hit is deferred as a known gap (no regression); revisit after step 2, whose run-to-return machinery it needs. Programmer to add it, and "an unevaluable condition stops", to `debugging-guide.md` |
+| 2026-12-15 | 26 | D1 plan from the programmer. Editor death cause (minidump `UECC-…AFB845F1…`): unhandled `0x80000003` on `FAsyncWriter_DarkSwarm` at `SleepNoStats+0`, original byte back: a **late hit on the adapter's own removed breakpoint**, delivered after detach. Plan: (1) log every `0x80000003` (address, thread, start address, rip, current/removed bp, outstanding interrupts) and classify; (2) continue late hits on removed breakpoints handled (rewind rip if needed); (3) swallow only extra engine break-ins; (4) detach drains pending events, 2 s cap. Tests 20 min |
+| 2026-12-15 | 26 | **Approved by the planner** with: classification log kept permanently; current-breakpoint check before the removed-set check; decision logic unit-tested as a pure function; simpler break-in rule allowed if counting is fragile; a real user int3 during the drain is the programmer's call, editor survival first; extra test (pause while a `__debugbreak` is due); 15 s post-detach health check on the final `mt_condition` run |
+| 2026-12-15 | — | Phone notifications for user decisions: `PushNotification` (Remote Control is on for the planner). Two tests were held back as "terminal is active", even with the screen locked; phone delivery is unproven. Third push (report ping, sent while the user wasn't typing in the planner) reached the phone: confirmed working. Fallback: ask in the planner session and wait; the user can answer from the Claude phone app over Remote Control |
+| 2026-12-15 | — | User: stop for the day after the D1 test. Planner shuts the PC down once the programmer reports, everything is closed and the notes are pushed. Work resumes 2026-12-16 |
+
+### Resume here (written 2026-12-15, before the end-of-day shutdown)
+
+**How the work is organised.** Two Claude Desktop sessions, both in `~/AppData/Local/nvim`:
+
+- **neovim-planner** plans, evaluates and decides. It doesn't edit code or commit. It keeps this log and sends the user phone pushes for reports and decisions.
+- **neovim-programmer** writes code, runs tests, records findings in these notes, and commits/pushes both repos (fork `unreal-fixes` → remote `mine`; config `main`).
+- Every decision goes from the programmer to the planner. The planner decides the small ones and asks the user about the important ones (with a push).
+- Each step runs: research (sources recorded) → plan sent to the planner → approve/adjust → implement (unit tests pass) → 20–30 min test budget set by the planner → report → results in these notes → no test editor or adapter left running.
+- Tests run like the user works: breakpoints, steps, Step Out, edits while running, pause, several threads, detach. Python harness `tools/unreal/edtest.py`: one adapter per scenario, every DAP message logged, the run stops if the editor freezes.
+
+**State at shutdown.**
+
+- Root cause 26 / conditions: done (fork `f853793`).
+- D1 (late hits on removed breakpoints and extra engine break-ins, which caused the stray stops and the editor death): plan approved, implemented and under its 20-min test at the time of writing. Its report gets its own row above. If that row is missing, the test didn't finish: start tomorrow by asking the programmer for the D1 state.
+- D2 (step dropped by a skipped hit): deferred until after step 2.
+
+**Next, in order.**
+
+1. If D1 failed, redo it.
+2. Step 2, the call engine (design: "Design for function calls in logpoints", step 2). Planner sends it to the programmer with a test budget of 25–30 min. It's the riskiest step: it freezes threads and runs code in the editor.
+3. Step 3, parse and resolve.
+4. Step 4, scalar return values.
+5. D2: finish a step after a skip, reusing step 2's run-to-return machinery.
+6. Step 5, field-reading rewrites for `IsValid()`, `Num()`, `IsZero()`.
+
+The user's target calls are `IsValid()`, `Num()`, `IsZero()` and `GetNumCrawlers()`.
 
 ## Open issues
 

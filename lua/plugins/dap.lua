@@ -131,11 +131,9 @@ local function breakpoint_here()
     return {}
 end
 
--- WORKAROUND (2026-12-15): the adapter sends logpoint lines and Unreal's own log lines as the same plain console
--- output, so nothing tells them apart. Every message <leader>dl sets starts with LP_PREFIX, and the Logpoints tab
--- keeps only output lines that start with it. A message set elsewhere (m in dap-view's Breakpoints panel) has no
--- prefix and doesn't show in the tab. Real fix, for another day: the adapter puts the logpoint's file and line on its
--- output event (~/docs/neovim/debugging.md, "Logpoints tab")
+-- The adapter puts a logpoint's file and line on its output event, and only on those (2026-12-16). FALLBACK for an
+-- adapter that doesn't: every message <leader>dl sets starts with LP_PREFIX, and the Logpoints tab takes the output
+-- lines that start with it. <leader>dl can't know which adapter will run, so it always writes the prefix
 local LP_PREFIX = "$LP$ "
 
 local function strip_lp_prefix(text)
@@ -183,6 +181,7 @@ local logpoints = {
     rows = {}, -- { time, file, line, text }
     max_rows = 5000,
     patterns = {}, -- logMessage -> Lua pattern matching its printed text
+    files = {}, -- path on an output event -> does the file exist
 }
 
 -- a logpoint's message as a pattern for the line it prints: {expr} matches anything, {{ and }} are literal braces
@@ -224,6 +223,49 @@ local function find_logpoint(text)
     end
 end
 
+-- the same file under different spellings: the adapter's path can differ from the buffer's in case and slashes
+local function path_key(path)
+    return vim.fs.normalize(path):lower()
+end
+
+-- the file and line on an output event, or nil without both or if the file isn't there. They are the ones the logpoint
+-- was set with. Text typed above it since then has moved its sign, so the sign's line wins when one sign is left to ask
+local function logpoint_position(body)
+    local path, line = body.source and body.source.path, body.line
+    if type(path) ~= "string" or path == "" or type(line) ~= "number" then
+        return nil
+    end
+    if logpoints.files[path] == nil then
+        logpoints.files[path] = vim.uv.fs_stat(path) ~= nil
+    end
+    if not logpoints.files[path] then
+        return nil
+    end
+    local text = strip_lp_prefix(body.output or ""):gsub("[\r\n]+$", "")
+    for buf, bps in pairs(require("dap.breakpoints").get()) do
+        local name = vim.api.nvim_buf_get_name(buf)
+        if name ~= "" and path_key(name) == path_key(path) then
+            local matches = {}
+            for _, bp in ipairs(bps) do
+                if bp.logMessage and text:match(logpoint_pattern(strip_lp_prefix(bp.logMessage))) then
+                    if bp.line == line then
+                        return name, line
+                    end
+                    table.insert(matches, bp.line)
+                end
+            end
+            return name, #matches == 1 and matches[1] or line
+        end
+    end
+    for _, buf in ipairs(vim.api.nvim_list_bufs()) do
+        local name = vim.api.nvim_buf_get_name(buf)
+        if name ~= "" and path_key(name) == path_key(path) then
+            return name, line
+        end
+    end
+    return path, line
+end
+
 local function format_row(row)
     local where = row.file and (vim.fs.basename(row.file) .. ":" .. row.line) or "?"
     return row.time .. "  " .. where .. "  " .. row.text
@@ -240,8 +282,7 @@ local function redraw_logpoints()
     vim.bo[buf].modifiable = false
 end
 
-local function add_logpoint_row(text)
-    local file, line = find_logpoint(text)
+local function add_logpoint_row(text, file, line)
     local row = { time = os.date("%H:%M:%S"), file = file, line = line, text = text }
     table.insert(logpoints.rows, row)
 
@@ -513,8 +554,12 @@ return {
             -- every line. The adapter sends each logpoint line as one event ending in a newline
             dap.listeners.after.event_output["logpoints_tab"] = function(_, body)
                 local output = body.output or ""
-                if vim.startswith(output, LP_PREFIX) then
-                    add_logpoint_row((output:sub(#LP_PREFIX + 1):gsub("[\r\n]+$", "")))
+                local text = strip_lp_prefix(output):gsub("[\r\n]+$", "")
+                local file, line = logpoint_position(body)
+                if file then
+                    add_logpoint_row(text, file, line)
+                elseif vim.startswith(output, LP_PREFIX) then
+                    add_logpoint_row(text, find_logpoint(text))
                 end
             end
             -- a new session starts with an empty tab, so an old run's lines don't mix in

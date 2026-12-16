@@ -80,10 +80,24 @@ For a member of the current object write `{this->Member}`, not `{Member}`: the s
 **A call runs the real code in the editor, at every hit, with everything it does**: a function that spawns, logs, locks
 or changes a value does so each time the line is reached. Call only functions that just look something up.
 
+**Unreal's small helpers work although they are inlined** (2026-12-16). The adapter reads the fields the engine's code would read; nothing runs:
+
+| On | Works |
+|---|---|
+| `TArray` | `Num()`, `IsEmpty()`, `IsValidIndex(3)` |
+| `TMap`, `TSet` | `Num()`, `IsEmpty()` |
+| `FString` | `Len()`, `IsEmpty()` |
+| An object pointer | `IsValid(Ptr)`, `!IsValid(Ptr)` |
+| `TWeakObjectPtr` | `IsValid()`, `Get()`, `Weak.Get()->GetX()` |
+| `TObjectPtr` | `Get()`; use it to go further: `{this->PersistentLevel.Get()->Actors.Num()}` (`->` straight on it fails) |
+
+`IsValid(Ptr)` on a pointer whose object is gone says `there is no valid object there`. A class with its own `IsValid()` or `IsEmpty()` is
+not covered.
+
 What is refused, with `<error: reason>` in the log line:
 
-- **Inlined functions:** `IsValid is inlined here, no copy to call`. Unreal inlines small functions in DebugGame too, so this is common:
-  `TArray::Num()` and `IsValid(Object)` can't be called. Read the fields instead (`{Items}` shows `Num=`).
+- **Inlined functions:** `IsValid is inlined here, no copy to call`. Unreal inlines small functions in DebugGame too, so your own
+  short getters are often gone. Read the fields instead. Unreal's common ones work anyway, see below.
 - More than one function that fits, a wrong argument count, unknown names.
 - Functions that return a struct or string by value (`GetName()`, `GetActorLocation()`).
 - A null or unreadable object, or a variable the compiler has dropped at that line.

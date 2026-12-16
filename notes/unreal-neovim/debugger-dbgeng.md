@@ -256,6 +256,7 @@ breakpoint in it, or a name looked up in it. LLDB opened all 1,000+ PDBs on atta
     (`9628a1a`, 2026-12-12) and nobody noticed for four days, because the replay tests skipped themselves: their sample programs weren't where the recordings look.
     `setVariable` on a field ran the register command, `r id=43`; a field named like a register would have overwritten the register. The test build now puts the
     programs in place. **Lesson: a skipped test is not a passed one; read why it skips.**
+21. **Rules for inlined helpers** (2026-12-16): `inlined_rules.cpp`. See "Rules for inlined helpers".
 
 ### Root cause 26 work (2026-12-14/15): a skipped hit drops a step in progress
 
@@ -979,7 +980,7 @@ stops count, and a timer ends the wait after 2 s. 20 of 20 detaches under events
 
 **Known limits of the chosen way:** an exception that unwinds past the frame, or a thread that ends, leaves the step unfinished: the target runs on, as today.
 
-### Rules for inlined helpers (step 5, researched 2026-12-16, plan sent, not built)
+### Rules for inlined helpers (step 5, 2026-12-16, patch 21)
 
 UE 5.8 source and the DarkSwarm editor's PDBs, read in a live editor:
 
@@ -994,6 +995,21 @@ UE 5.8 source and the DarkSwarm editor's PDBs, read in a live editor:
 
 - **`RF_MirroredGarbage` on the object isn't enough** for `IsValid`: it misses `Unreachable`, so the item has to be read.
 - `FWeakObjectPtr::IsValid()` and `FString::Len()` have callable copies in CoreUObject and Core: the truth to test the rules against.
+
+**Built** (`inlined_rules.cpp`), approved by the planner. Also `.Get()` on `TWeakObjectPtr` and `TObjectPtr`. Flag values come from the PDB's enum.
+
+| Check | Result |
+|---|---|
+| Sample with the engine's type names: empty, removed elements, 64-bit sizes, garbage, unreachable, null, unresolved, index out of range | 81 of 81 |
+| Sample with other layouts (compact set, remote weak pointer, renamed field) | 10 of 10 refused |
+| Editor: weak pointers to 80 live, 20 marked, 20 reused, 20 empty places, 2 unset: rule, engine's `FWeakObjectPtr::IsValid()`, `Get()` and `IsValid(Ptr)` | 142 of 142 the same |
+| Editor: a map with 251 entries against its bit array, arrays against natvis | right |
+
+- A class with its own `IsEmpty()` or `IsValid()` (`FConfigFile`, `FDS_DamageTarget`) still says "inlined": the rules know engine types only.
+- `this->PersistentLevel->Actors.Num()` fails: the evaluator can't go through a `TObjectPtr` with `->`. `this->PersistentLevel.Get()->Actors.Num()` works.
+- `IsValid(Ptr)` on an object that is gone says "there is no valid object there" instead of `false`.
+- A call on both sides of a comparison stays unsupported (`A.Num() == B.Num()`).
+- The known adapter crash (`dbgeng.dll+0x6f37e`, fast edits) came up once in 16 runs of `names.py values` on this build, 0 in 15 on the one before.
 
 ## Function calls: process log
 
@@ -1046,6 +1062,7 @@ user; the rest the planner decides and logs here.
 | 2026-12-16 | — | **Double print accepted:** ~80% of repeats dropped, 0 real hits lost in 16,000 lines; the rest can't be told from a loop that counts in memory, so it's an open issue. Detach under nonstop debug output: 8 of 8, slowest 2.28 s |
 | 2026-12-16 | — | The skipped replay tests had never run on this PC (sample programs in another build folder). Now: 13 pass, 4 skip, 8 fail always, also on `d100ff5`. **Decision (planner):** 20 min to compare with upstream's base commit; a regression from the fork is fixed before step 5 is built, otherwise it's noted as an environment limit |
 | 2026-12-16 | — | Replay tests found **two regressions from `9628a1a` (2026-12-12)**: setting a struct field from Locals ran the register command instead (a field named like a register would have overwritten it), and stack locals had no address. Fixed on `fix/set-struct-field` (`51f7122`); install approved after an editor check. Six other replay tests fail the same on upstream v0.3.0 with System32's dbgeng, cause unknown; function and data breakpoints and the exception filter get a 10-min hand check. Next: step 5 plan |
+| 2026-12-16 | 5 | Regression fixes installed (`c3928ce`). Function and data breakpoints and the C++ exception filter work by hand. **Step 5 plan approved by the planner:** rules only where the interpreter says "inlined": TArray, FString, TSet, TMap, `IsValid(Ptr)`, TWeakObjectPtr, `TObjectPtr::Get()`. `IsValid` reads Garbage and Unreachable from the object's entry in GUObjectArray (the planner's RF_MirroredGarbage was wrong; checked in UE 5.8 `Object.h:1861`). Bars: 0 wrong values, 0 lost steps. Setting a field behind a pointer from Locals: not tonight, to be offered to the user |
 
 ### Resume here
 

@@ -1009,7 +1009,7 @@ when the break-in thread gets to run. Why the engine doesn't get the thread past
 Evidence (`tools/unreal/clearhit`, test program, event trace of a test build; runs in the fork's `local-logs/2026-12-16-repeats`):
 - Mode `core` (program on one core, logging thread first) starves the break-in thread: 72 of 80 actions had repeats, up to 2,115 in one, on clear, edit, far edit and pause alike.
   `c3928ce` the same, so `SetInterrupt` or `DebugBreakProcess` makes no difference.
-- 2,426 repeats in a row traced: all with a break-in outstanding, all with the same registers.
+- 2,426 repeats traced in one run (552 in the longest row): all with a break-in outstanding, all with the same registers.
 - In the ordinary mode a break-in takes 6 to 10 ms and only single repeats turn up (the older open issue). In the editor's three cases it took 25 to 50 ms.
 - **Hit counts count the repeats:** a breakpoint for the 60th hit stopped after 0 to 10 passes in mode `core`, 10 of 10 on both builds. Ordinary mode: 0 to 2 early.
   Conditions weren't tried; they are decided on the same hits.

@@ -979,6 +979,22 @@ stops count, and a timer ends the wait after 2 s. 20 of 20 detaches under events
 
 **Known limits of the chosen way:** an exception that unwinds past the frame, or a thread that ends, leaves the step unfinished: the target runs on, as today.
 
+### Rules for inlined helpers (step 5, researched 2026-12-16, plan sent, not built)
+
+UE 5.8 source and the DarkSwarm editor's PDBs, read in a live editor:
+
+| Helper | What the engine does | Fields in the PDB |
+|---|---|---|
+| `TArray::Num`, `IsEmpty`, `IsValidIndex(i)` | `ArrayNum`, `== 0`, `0 <= i < ArrayNum` | `ArrayNum` |
+| `FString::Len`, `IsEmpty` | `Data.ArrayNum - 1` (0 if empty), `Data.ArrayNum <= 1` | `Data` |
+| `TSet::Num` | sparse: `Elements.Data.ArrayNum - Elements.NumFreeIndices` (`UE_USE_COMPACT_SET_AS_DEFAULT` is 0 here too) | `Elements` not seen in the PDB yet |
+| `TMap::Num` | `Pairs.Num()` | `Pairs`, a `TSet` |
+| `IsValid(Object)` | not null, and the object's `FUObjectItem` has neither `Garbage` (1<<21) nor `Unreachable` (1<<28) | `UObjectBase::InternalIndex`; `GUObjectArray.ObjObjects.Objects[i / 65536][i % 65536]`, 64K per chunk; `FlagsAndRefCount`, flags in the upper half |
+| `Weak.IsValid()` | index and serial number match the item, then the same flags | `WeakPtr.ObjectIndex`, `ObjectSerialNumber`; item `SerialNumber` |
+
+- **`RF_MirroredGarbage` on the object isn't enough** for `IsValid`: it misses `Unreachable`, so the item has to be read.
+- `FWeakObjectPtr::IsValid()` and `FString::Len()` have callable copies in CoreUObject and Core: the truth to test the rules against.
+
 ## Function calls: process log
 
 Kept by the planner session (neovim-planner); the programmer session (neovim-programmer) writes code and tests.

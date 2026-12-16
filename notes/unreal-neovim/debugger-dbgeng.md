@@ -1276,7 +1276,7 @@ user; the rest the planner decides and logs here.
 **State (2026-12-16, 13:45).**
 
 - Installed on the home PC: `14dff39`. Rollback: `build/kept/e0f9ca0.exe`.
-- Work PC: `unreal-fixes` is cleared for use (`6306c98`; one line of docs since). The user hasn't said yet that it's built there. Its Defender may flag the adapter too.
+- Work PC: `unreal-fixes` is cleared for use (`6306c98`). The user hasn't said yet that it's built there. Its Defender may flag the adapter too.
 - Sessions never change Defender settings; a new detection goes to the user.
 - No work is in progress.
 

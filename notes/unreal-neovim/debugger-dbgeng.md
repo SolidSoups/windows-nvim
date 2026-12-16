@@ -998,7 +998,37 @@ stops count, and a timer ends the wait after 2 s. 20 of 20 detaches under events
 3. 12:01, installed again, installed path: pass. 33 rows in the tab, none with the prefix; 10 pauses, 10 stops; step 1640 -> 1648; detach 1.3 s;
    0 of 80 threads suspended afterwards.
 
-**Next action:** a short plan for "A logpoint hit repeats while its breakpoint is being cleared" (Open issues), to the planner before any work.
+**Next action:** the planner decides on the filter in "A hit repeats while a break-in is outstanding".
+
+### A hit repeats while a break-in is outstanding (2026-12-16, understood, no fix built)
+
+**What happens:** the adapter breaks in (pause, clear, any breakpoint edit, also of another line). Windows makes a thread in the target for it. Until that thread has
+run to its int3, every `g` puts a thread that stands on a logpoint back on the same int3: same thread, address, registers and counter, about 1.2 ms apart. It ends
+when the break-in thread gets to run. Why the engine doesn't get the thread past its breakpoint then isn't known.
+
+Evidence (`tools/unreal/clearhit`, test program, event trace of a test build; runs in the fork's `local-logs/2026-12-16-repeats`):
+- Mode `core` (program on one core, logging thread first) starves the break-in thread: 72 of 80 actions had repeats, up to 2,115 in one, on clear, edit, far edit and pause alike.
+  `c3928ce` the same, so `SetInterrupt` or `DebugBreakProcess` makes no difference.
+- 2,426 repeats in a row traced: all with a break-in outstanding, all with the same registers.
+- In the ordinary mode a break-in takes 6 to 10 ms and only single repeats turn up (the older open issue). In the editor's three cases it took 25 to 50 ms.
+- **Hit counts count the repeats:** a breakpoint for the 60th hit stopped after 0 to 10 passes in mode `core`, 10 of 10 on both builds. Ordinary mode: 0 to 2 early.
+  Conditions weren't tried; they are decided on the same hits.
+
+**What a filter would do** (same thread, address and registers as the hit before, break-in outstanding), computed from traces, not built:
+
+| Trace | Drop every one | Let one through, then drop |
+|---|---|---|
+| One logpoint in a tight in-memory loop, 413 break-ins (worst case: real hits look like repeats) | 2 repeats dropped, **114 real lines lost** (0.28 per break-in) | 2 dropped, 0 lost |
+| Two logpoints in that loop, 453 break-ins | 5 dropped, 0 lost | 1 dropped, 0 lost |
+| Two logpoints, mode `core` | 16,705 dropped, 0 lost | 16,675 dropped, 0 lost |
+| One logpoint in a tight loop, mode `core` (run cut off by its deadline) | 11,217 dropped, 15 lost | 11,217 dropped, 0 lost |
+
+Staying silent only for the logpoints a clear removes loses nothing either, but leaves pause, edit and hit counts as they are.
+
+**Dead ends:** the guess that the new thread is slow because it runs every DLL's thread start: break-in threads skip that (0 of them ran the test's). First runs showed
+no repeats because hardly any hit fell into the break-in. A first "0 real lines lost" was worthless: the counter went through a register, so no two passes looked alike.
+
+**Also seen:** in mode `core` with a loop that never sleeps, the test hit its deadline on both tries: hits can hold a pause off for a long time.
 
 ### Windows Defender blocks the installed adapter (2026-12-16, settled by the user)
 
@@ -1189,6 +1219,8 @@ user; the rest the planner decides and logs here.
 | 2026-12-16 | freeze | The installed `c3928ce` has the freeze too: 1 in ~4,400 pauses on the test program with a plain logpoint (pause, edit, continue), so the call engine isn't the cause. 0 in ~6,500 on the newer build. Planner told the user: save before debugging with logpoints. Research goes on |
 | 2026-12-16 | freeze | **Cause found:** `SetInterrupt` from our pause thread writes dbgeng's global status unlocked; colliding with a logpoint hit it loses the "threads suspended" bit, so continue resumes nothing. Reproduced by clearing the bit (2 of 2) and read live in 3 natural freezes; `DebugBreakProcess` instead: 0 in ~63,000 (SetInterrupt: 3 in ~38,600). Test program only. **Fix approved by the planner:** `DebugBreakProcess` for pause, resend and drain; failed waits reported; safety net after detach; no other cross-thread engine calls. 90 min, planner gives the install go-ahead |
 | 2026-12-16 | Freeze | **Fix accepted, install approved** (`e0f9ca0`: freeze fix, step 5, breakpoint-edit race, marking). Checked by the planner: logs and code. ~214,600 break-ins on the test program, 0 freezes; the old way in the same conditions froze, crashed and lost the target once each in 33,400. Editor: 136 pauses in two sessions, clean. Silent starts 0 of 376 without break-ins during the attach; the older 3 of ~70 stay unexplained. **Accepted exception:** one `SetInterrupt` after 3 s without a break-in and 1 s without events, for a target stuck in the loader: with no events the engine isn't writing the flag. Failures accepted because `c3928ce` shows the same: `slow_eval_edits`, `walk`, `names_cost` (hit repeated during a clear). |
+| 2026-12-16 | Freeze | **Installed and cleared** (`e0f9ca0`, SHA1 `5cfe2e9b`, home PC 12:01). First smoke failed because the script ran `:UnrealAttach` from an engine file; rolled back, script corrected, installed again, smoke passed on the installed path. Checked by the planner: hash, log, `unreal-fixes` pushed, nothing left running. `unreal-fixes` is cleared for the work PC |
+| 2026-12-16 | Repeats | Plan approved for a logpoint hit that repeats while its breakpoint is cleared: reproduce and measure only, 30 min; the fix needs a new go-ahead |
 
 ### Resume here
 
@@ -1201,19 +1233,18 @@ user; the rest the planner decides and logs here.
 - Docs are written before any pause, without the user asking.
 - Tests stay at a scale the user could reach in a working day (user, 2026-12-15: tens of thousands of breakpoint edits is unrealistic). A fault seen only far beyond that is noted as an open issue, not chased.
 
-**State (2026-12-16, 11:55).**
+**State (2026-12-16, 12:15).**
 
-- Install of `e0f9ca0` approved, being done by the programmer. Until the row after it says "installed", the home PC runs `c3928ce` (kept as `build/kept/c3928ce.exe` for a rollback).
-- Work PC: stays on `c3928ce` until the planner clears `unreal-fixes`.
+- Installed on the home PC: `e0f9ca0`. Rollback: `build/kept/c3928ce.exe`.
+- Work PC: `unreal-fixes` is cleared for use (`e0f9ca0`). The user hasn't said yet that it's built there. Its Defender may flag the adapter too.
 - Sessions never change Defender settings; a new detection goes to the user.
 
 **Next, in order.**
 
-1. Install, check the hash, smoke test through Neovim itself, push to `unreal-fixes`, correct the guide and these notes.
-2. The planner verifies and clears `unreal-fixes` for the work PC.
-3. Find out why a hit repeats while its breakpoint is being cleared (open issue, 30 min cap, plan first).
-4. Offer the user: setting a field behind a pointer (fields of `this`) from Locals.
-5. For the user: try `{DamageRequest.Target.GetKind()}` at `DS_DamageWorldSubsystem.cpp:157` in play.
+1. Measure why a hit repeats while its breakpoint is being cleared (30 min cap), then the planner decides on a fix.
+2. Waiting for the user: may `attach_to` in `lua/config/unreal.lua` drop its project check, so attaching works from an engine file? Not before they say yes.
+3. Offer the user: setting a field behind a pointer (fields of `this`) from Locals.
+4. For the user: try `{DamageRequest.Target.GetKind()}` at `DS_DamageWorldSubsystem.cpp:157` in play.
 
 **User decisions that still hold.** Function calls come before everything else. A call is given 5 s, then left running, no force rewind. Inlining stays on in their builds: no `bUseInlining=false`, no `inline_depth` pragma.
 
@@ -1237,8 +1268,8 @@ user; the rest the planner decides and logs here.
 - **`:UnrealAttach` and F5 refuse from an engine file**: "No .uproject above this file" (found 2026-12-16). `find_project` looks above the current file, and
   `attach_to` in `lua/config/unreal.lua` calls it only to see that an engine exists. Repro: open `SlateApplication.cpp` from the engine folder with an editor running, then
   `:UnrealAttach`. Way round: switch to a project file first. Not changed: the user decides.
-- **A logpoint hit repeats while its breakpoint is being cleared** (found 2026-12-16, `c3928ce` too): clear at the moment of a hit, and that line is printed 7 to 16
-  times in 25 to 45 ms, until the clear is done. Seen in `names_cost` traces in the editor (`local-logs/2026-12-16-freeze/fix-bars`). Cause not looked into.
+- **A hit repeats while the adapter breaks in: at a pause, clear or edit** (found 2026-12-16, `c3928ce` too). Seen in the editor as 7 to 16 equal lines in 25 to 45 ms.
+  Understood, no fix built: see "A hit repeats while a break-in is outstanding".
 - **A data breakpoint stops at every write**, also when the value stays the same, and gives "breakpoint" as its reason.
 - **A failing expression in a condition or watch is slow** (a misspelled name in a watch: 23 s); in logpoints it costs that once since patch 16. Before: and nearly stops the editor (`{$TID}` on `SleepNoStats`: 4 lines and 0-1 frames in 8 s; without it 2263 lines, 24 frames).
 - **A `__debugbreak` is sometimes reported twice** (1 in ~70, 2 ms apart); a second continue clears it. No work planned.

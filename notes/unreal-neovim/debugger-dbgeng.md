@@ -980,6 +980,14 @@ stops count, and a timer ends the wait after 2 s. 20 of 20 detaches under events
 
 **Known limits of the chosen way:** an exception that unwinds past the frame, or a thread that ends, leaves the step unfinished: the target runs on, as today.
 
+### Windows Defender blocks the installed adapter (2026-12-16, OPEN, needs the user)
+
+Defender reports the c3928ce build as `Behavior:Win32/DefenseEvasion.A!ml`. 04:02: it removed `build/c3928ce-src/.../dap-dbgeng.exe` and
+`build/kept/c3928ce.exe`. 04:09: it blocked `build/windows-x64-release/src/dap-dbgeng.exe`, the one Neovim starts. **Debugging from Neovim doesn't work until this is settled.**
+The exe is our own build of our own source. The name ends in `!ml`, a guess by a model; the adapter does suspend threads and run code in another
+process, which may be what it reacts to (not proven). The user decides whether to allow it, in Windows Security > Protection history. No exclusion was
+added and nothing was rebuilt or swapped in to get around it.
+
 ### Editor frozen after a pause and continue (2026-12-16, OPEN, blocks the install)
 
 **Seen once**, in a 2 min editor session on the build with the race fix and the marking (`build/kept/final.exe`), at a person's pace: pause, set a

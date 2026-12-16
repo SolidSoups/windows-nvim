@@ -258,6 +258,7 @@ breakpoint in it, or a name looked up in it. LLDB opened all 1,000+ PDBs on atta
     programs in place. **Lesson: a skipped test is not a passed one; read why it skips.**
 21. **Rules for inlined helpers** (2026-12-16): `inlined_rules.cpp`. See "Rules for inlined helpers".
 22. **No target left frozen after a pause** (2026-12-16, fork `7c20849`, `fa0e2eb`): no `SetInterrupt` race any more. See "Editor frozen after a pause and continue".
+23. **A hit doesn't repeat during a break-in** (2026-12-16, `wip/repeated-hits`, not installed): `util/break_in_repeats.h`. See "A hit repeats while a break-in is outstanding".
 
 ### Root cause 26 work (2026-12-14/15): a skipped hit drops a step in progress
 
@@ -998,9 +999,9 @@ stops count, and a timer ends the wait after 2 s. 20 of 20 detaches under events
 3. 12:01, installed again, installed path: pass. 33 rows in the tab, none with the prefix; 10 pauses, 10 stops; step 1640 -> 1648; detach 1.3 s;
    0 of 80 threads suspended afterwards.
 
-**Next action:** the planner decides on the filter in "A hit repeats while a break-in is outstanding".
+**Next action:** the planner decides on installing patch 23 (`wip/repeated-hits`), see "A hit repeats while a break-in is outstanding".
 
-### A hit repeats while a break-in is outstanding (2026-12-16, understood, no fix built)
+### A hit repeats while a break-in is outstanding (2026-12-16, filter built as patch 23, NOT INSTALLED)
 
 **What happens:** the adapter breaks in (pause, clear, any breakpoint edit, also of another line). Windows makes a thread in the target for it. Until that thread has
 run to its int3, every `g` puts a thread that stands on a logpoint back on the same int3: same thread, address, registers and counter, about 1.2 ms apart. It ends
@@ -1027,6 +1028,26 @@ Staying silent only for the logpoints a clear removes loses nothing either, but 
 
 **Dead ends:** the guess that the new thread is slow because it runs every DLL's thread start: break-in threads skip that (0 of them ran the test's). First runs showed
 no repeats because hardly any hit fell into the break-in. A first "0 real lines lost" was worthless: the counter went through a register, so no two passes looked alike.
+
+**The filter (patch 23):** "let one through, then drop", per thread and breakpoint, before conditions, hit counts and calls. Ends when the break-in arrives or fails, or
+5 s after it was sent. The user's continue and steps start over. Results of the built exe, against the installed `e0f9ca0`:
+
+| Check | Filter | `e0f9ca0` |
+|---|---|---|
+| Mode `core`: most repeats in one action | 2 | 2,115 |
+| Mode `core`, stop at the 60th hit, 3 pauses on the way | 39 of 40 within 1 (one 2 early) | 0 of 10 (50 to 60 early) |
+| The same with a condition as well; a condition alone | 10 of 10; 10 of 10 | not run |
+| Ordinary, 60th hit, 3 pauses: more than 1 early | 2 of 40, and 3 of 15 in an earlier run (at most 3) | 4 of 40 |
+| Ordinary, no pauses | 0 of 40 | 0 of 40 |
+| Ordinary, 600 actions: passes never printed | 0 | 0 |
+| Editor, `names_cost` | 3 of 3; dropped runs of 1 to 31 repeats | failed 1 of 2 |
+
+- **A count can still be early by about one per pause:** most likely the hit let through. Pauses cause it: without them all 80 counts were right.
+- **Real lines lost when the break-in is late for another reason:** target mode `late` makes the break-in thread sleep 1.5 s while a tight loop with equal registers runs on. The
+  filter then dropped 8,000 to 10,000 real hits per action, until the break-in arrived or the 5 s were over; after that lines came again. Artificial, but nothing tells the two apart.
+- Mode `never` (the break-in thread ends without its int3): given up after 5 s in the log; the edit itself is never answered then, as before. A `DebugBreakProcess` that fails
+  takes itself off the count; read in the code, not tested.
+- Unit 143 pass, changes, names 2 of 2, step rules pass, except `walk` (known) and `landing`: logged twice 3 in 450, `e0f9ca0` 6 in 450, the filter not involved. 180 pauses, no freeze.
 
 **Also seen:** in mode `core` with a loop that never sleeps, the test hit its deadline on both tries: hits can hold a pause off for a long time.
 
@@ -1221,6 +1242,7 @@ user; the rest the planner decides and logs here.
 | 2026-12-16 | Freeze | **Fix accepted, install approved** (`e0f9ca0`: freeze fix, step 5, breakpoint-edit race, marking). Checked by the planner: logs and code. ~214,600 break-ins on the test program, 0 freezes; the old way in the same conditions froze, crashed and lost the target once each in 33,400. Editor: 136 pauses in two sessions, clean. Silent starts 0 of 376 without break-ins during the attach; the older 3 of ~70 stay unexplained. **Accepted exception:** one `SetInterrupt` after 3 s without a break-in and 1 s without events, for a target stuck in the loader: with no events the engine isn't writing the flag. Failures accepted because `c3928ce` shows the same: `slow_eval_edits`, `walk`, `names_cost` (hit repeated during a clear). |
 | 2026-12-16 | Freeze | **Installed and cleared** (`e0f9ca0`, SHA1 `5cfe2e9b`, home PC 12:01). First smoke failed because the script ran `:UnrealAttach` from an engine file; rolled back, script corrected, installed again, smoke passed on the installed path. Checked by the planner: hash, log, `unreal-fixes` pushed, nothing left running. `unreal-fixes` is cleared for the work PC |
 | 2026-12-16 | Repeats | Plan approved for a logpoint hit that repeats while its breakpoint is cleared: reproduce and measure only, 30 min; the fix needs a new go-ahead |
+| 2026-12-16 | Repeats | Confirmed: any outstanding break-in repeats a hit, and hit counts count the repeats, so they stop early. **Fix approved**: while a break-in is outstanding let one identical hit through, then drop (0 real lines lost in 413 break-ins in the worst-case loop; dropping every one lost 114). Before the hit counter and the condition. Planner's reason: a hit count that stops early is a wrong answer, an extra line isn't. 30 min, install needs a new go-ahead |
 
 ### Resume here
 
@@ -1241,7 +1263,7 @@ user; the rest the planner decides and logs here.
 
 **Next, in order.**
 
-1. Measure why a hit repeats while its breakpoint is being cleared (30 min cap), then the planner decides on a fix.
+1. Build the approved filter for repeated hits on `wip/repeated-hits` (30 min cap), then the planner decides on the install.
 2. Waiting for the user: may `attach_to` in `lua/config/unreal.lua` drop its project check, so attaching works from an engine file? Not before they say yes.
 3. Offer the user: setting a field behind a pointer (fields of `this`) from Locals.
 4. For the user: try `{DamageRequest.Target.GetKind()}` at `DS_DamageWorldSubsystem.cpp:157` in play.
@@ -1269,7 +1291,9 @@ user; the rest the planner decides and logs here.
   `attach_to` in `lua/config/unreal.lua` calls it only to see that an engine exists. Repro: open `SlateApplication.cpp` from the engine folder with an editor running, then
   `:UnrealAttach`. Way round: switch to a project file first. Not changed: the user decides.
 - **A hit repeats while the adapter breaks in: at a pause, clear or edit** (found 2026-12-16, `c3928ce` too). Seen in the editor as 7 to 16 equal lines in 25 to 45 ms.
-  Understood, no fix built: see "A hit repeats while a break-in is outstanding".
+  Filter built, not installed: see "A hit repeats while a break-in is outstanding".
+- **Hits can hold a pause off**: with the program on one core and a logpoint in a loop that never sleeps, the break-in thread hardly gets to run (both tries ended at the
+  test's deadline). Not looked into.
 - **A data breakpoint stops at every write**, also when the value stays the same, and gives "breakpoint" as its reason.
 - **A failing expression in a condition or watch is slow** (a misspelled name in a watch: 23 s); in logpoints it costs that once since patch 16. Before: and nearly stops the editor (`{$TID}` on `SleepNoStats`: 4 lines and 0-1 frames in 8 s; without it 2263 lines, 24 frames).
 - **A `__debugbreak` is sometimes reported twice** (1 in ~70, 2 ms apart); a second continue clears it. No work planned.

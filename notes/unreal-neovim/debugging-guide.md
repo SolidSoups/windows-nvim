@@ -104,6 +104,12 @@ Locals at that stop.
 a `__debugbreak` on any thread during a step stops there, and the step is over. If the console says
 `step lost, press pause`, the adapter couldn't find its way back: press `F6`.
 
+**Changing a value:** locals and fields of a local struct can be set in the variables window. A field behind a pointer, such as anything in `this`, can't:
+type `?? this->Scale = 2` in the debug console instead (`1` and `0` for a bool).
+
+**Other breakpoints** the adapter knows, checked on a small program: by function name (`Module!Class::Function`), on a variable (stops at every write, also of the
+same value), and on C++ exceptions (filter `cpp`).
+
 **Hover and watch** take C++ expressions in the stopped frame: locals, `this->SlateWindows`, member chains,
 casts. Function calls (`Actor->GetName()`) are untested; read fields or expand the value instead. A global from a
 module whose symbols aren't loaded needs the module name: `UnrealEditor_Core!GEngineIni`,

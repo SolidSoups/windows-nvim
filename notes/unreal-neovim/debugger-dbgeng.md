@@ -248,6 +248,14 @@ breakpoint in it, or a name looked up in it. LLDB opened all 1,000+ PDBs on atta
      They pass (141 of 141) after a full build with `DAP_DBGENG_WINDBG_PATH=C:\Windows\System32\dbgeng.dll`. Run them that way from now on.
 16. (2026-12-16, fork `1d5198f`, `d100ff5`) **Function calls by name in logpoints** and a **crash log** for the adapter itself. See "v1: calls by name
     in logpoints" and "The adapter crash under fast breakpoint edits" below. New file the adapter needs: `msdia140.dll` next to the exe.
+17. **Steps survive hits that don't stop** (2026-12-16): `debugger_session_step.cpp`, `util/step_plan.h`. See "Steps lost to silent hits".
+18. **Detach ends within about 2 s** (2026-12-16): `drain_late_hits_before_detach` counts only int3s and stops, and a timer ends the wait.
+19. **Most repeated hits are dropped** (2026-12-16): `debugger_session_repeats.cpp`. 16,000 lines in three minutes (free running, stepping, pausing),
+    2,700 repeats dropped, **0 real hits lost**; editor session 204 of 204 steps right, 514 dropped. The rest: open issues.
+20. **Struct fields can be set and locals have an address again** (2026-12-16, fork `c3928ce`). Both were broken by patch 5's move to the data model
+    (`9628a1a`, 2026-12-12) and nobody noticed for four days, because the replay tests skipped themselves: their sample programs weren't where the recordings look.
+    `setVariable` on a field ran the register command, `r id=43`; a field named like a register would have overwritten the register. The test build now puts the
+    programs in place. **Lesson: a skipped test is not a passed one; read why it skips.**
 
 ### Root cause 26 work (2026-12-14/15): a skipped hit drops a step in progress
 
@@ -612,8 +620,6 @@ the client never sees the stop.
    GetName()`) waits: it needs hidden-pointer return space, and its destructor would never run, so every hit leaks.
 5. **Later, separate:** an Unreal rewrite table for inlined helpers that reads fields instead of calling (`Num()` →
    `ArrayNum`, `IsZero()` → X/Y/Z == 0, `IsValid(p)` → null + flags check).
-17. **Steps survive hits that don't stop** (2026-12-16): `debugger_session_step.cpp`, `util/step_plan.h`. See "Steps lost to silent hits".
-18. **Detach ends within about 2 s** (2026-12-16): `drain_late_hits_before_detach` counts only int3s and stops, and a timer ends the wait.
 
 **Step 1 built and measured (2026-12-14, patch 11).** Unit/integration tests: 111 pass. Harness: scratchpad
 `lp/logtest.py` on `target_mt.exe` (four threads through one line every ~1 ms; it exits with `CORRUPT` if a thread
@@ -1020,6 +1026,10 @@ user; the rest the planner decides and logs here.
 | 2026-12-16 | — | **User:** when everything is finished, document the work and shut the PC down. Microsoft Paint may be ended if it's still open (the user said so); nothing else should block. Planner's order: queue above → build step 5 → logpoint output marked by the adapter → docs and pushes → nothing running → `shutdown /s /t 120`, not forced. If something needs the user, document it and shut down anyway |
 | 2026-12-16 | — | Usage credits are off; the 5-hour limit (71% at 01:26, resets 02:40) may cut both sessions off. Programmer pushes checkpoints to `wip/d2`, tests clean up after themselves. Planner has wake-up timers at 02:43 and 07:50 and restarts the programmer then; whether a session resumes by itself after a limit is untested |
 | 2026-12-16 | — | **User:** push a notification every time the programmer moves to a next step. Programmer messages the planner at each step change; the planner checks it and sends the push |
+| 2026-12-16 | D2 | **Done, installed, accepted by the planner** (fork `76a17a6` detach deadline, `14489e0` steps; notes `212e4c3`, patches 17-18). Test program: 3200 steps, 0 lost, 0 misplaced. Editor: 421 of 421 steps in 5 min with 43 pauses and 71 edits; 12 of 13 scenarios, the 13th (`slow_eval_edits`) fails the same on `d100ff5`. Detach with events every 16 ms: 20 of 20. Open: which 8 unit tests are newly skipped; an 8-run detach under nonstop debug output. Next: double print, 30 min |
+| 2026-12-16 | — | **Double print accepted:** ~80% of repeats dropped, 0 real hits lost in 16,000 lines; the rest can't be told from a loop that counts in memory, so it's an open issue. Detach under nonstop debug output: 8 of 8, slowest 2.28 s |
+| 2026-12-16 | — | The skipped replay tests had never run on this PC (sample programs in another build folder). Now: 13 pass, 4 skip, 8 fail always, also on `d100ff5`. **Decision (planner):** 20 min to compare with upstream's base commit; a regression from the fork is fixed before step 5 is built, otherwise it's noted as an environment limit |
+| 2026-12-16 | — | Replay tests found **two regressions from `9628a1a` (2026-12-12)**: setting a struct field from Locals ran the register command instead (a field named like a register would have overwritten it), and stack locals had no address. Fixed on `fix/set-struct-field` (`51f7122`); install approved after an editor check. Six other replay tests fail the same on upstream v0.3.0 with System32's dbgeng, cause unknown; function and data breakpoints and the exception filter get a 10-min hand check. Next: step 5 plan |
 
 ### Resume here
 
@@ -1056,8 +1066,15 @@ user; the rest the planner decides and logs here.
 - **The engine misses hits when several threads run the same breakpoint line** (found 2026-12-16, old and new builds). Three threads on one line, no
   stepping: of 100 continues 17 skipped at least one round and 15 reported the same round twice; on a line only one thread runs, 100 of 100 exact. So
   counts and logs from worker-thread code can have gaps, and a step there can be missed.
-- **A logpoint line is printed twice now and then** when another thread is stopped or stepped at the same time (19 of 189 lines while stepping); a hit
-  count counts it twice too, presumably. Same section.
+- **A logpoint line is still printed twice now and then** (about 6% of lines with two busy logpoints, was 20%; patch 19). What's left: the thread's own
+  hit is the first event after its resume, with the same registers. A real pass of a loop that counts in memory only looks the same (252 such cases,
+  41 of them repeats), so dropping them would lose real hits. Conditions and hit counts see these repeats too.
+- **Fields behind a pointer can't be set from Locals or a watch** (`this->Scale`): the engine's `WriteSymbol` refuses, in upstream v0.3.0 too. A field of a
+  local struct works. Way round, tested in the editor: `?? this->Scale = 2` in the console. Likely fix: write the bytes at the known address ourselves.
+- **Six replay tests fail with System32's dbgeng, in upstream v0.3.0 with the same text** (2026-12-16): memory read/write, set expression, function,
+  instruction and data breakpoint, C++ exception filter. Why isn't known. By hand (`tools/unreal/fields/fields.py`) set expression, memory write, function and
+  data breakpoints and the exception filter do work; instruction breakpoints weren't tried.
+- **A data breakpoint stops at every write**, also when the value stays the same, and gives "breakpoint" as its reason.
 - **A failing expression in a condition or watch is slow** (a misspelled name in a watch: 23 s); in logpoints it costs that once since patch 16. Before: and nearly stops the editor (`{$TID}` on `SleepNoStats`: 4 lines and 0-1 frames in 8 s; without it 2263 lines, 24 frames).
 - **A `__debugbreak` is sometimes reported twice** (1 in ~70, 2 ms apart); a second continue clears it. No work planned.
 - **Killing the adapter during a function call can kill the target** (patch 15). Survival isn't promised.

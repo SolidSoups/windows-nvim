@@ -769,10 +769,6 @@ end
 
 -- nvim-dap sends breakpoints set before this when the session starts
 local function attach_to(pid, config)
-	local _, _, engine = find_project()
-	if not engine then
-		return
-	end
 	-- a second dap.run with the same name restarts the session, and a restart can end the editor
 	if debugging() then
 		vim.notify("The debugger is already attached", vim.log.levels.WARN)

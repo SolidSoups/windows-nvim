@@ -1009,7 +1009,9 @@ UE 5.8 source and the DarkSwarm editor's PDBs, read in a live editor:
 - `this->PersistentLevel->Actors.Num()` fails: the evaluator can't go through a `TObjectPtr` with `->`. `this->PersistentLevel.Get()->Actors.Num()` works.
 - `IsValid(Ptr)` on an object that is gone says "there is no valid object there" instead of `false`.
 - A call on both sides of a comparison stays unsupported (`A.Num() == B.Num()`).
-- The known adapter crash (`dbgeng.dll+0x6f37e`, fast edits) came up once in 16 runs of `names.py values` on this build, 0 in 15 on the one before.
+- **Open: one unexplained failure of `names.py`.** The first full run on this build printed 24 FAIL lines in a row in `values` (from `U16()` on) and
+  hit its 200 s limit. No crash dump from that time; its log was overwritten. Not seen again in 61 later runs of `values` on this build.
+- The adapter also crashed once in those 61 runs (`dbgeng.dll+0x6f37e`, the known crash), and once in 39 on the D2 build (`installed_d2.exe`).
 
 ## Function calls: process log
 

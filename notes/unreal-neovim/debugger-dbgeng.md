@@ -258,7 +258,7 @@ breakpoint in it, or a name looked up in it. LLDB opened all 1,000+ PDBs on atta
     programs in place. **Lesson: a skipped test is not a passed one; read why it skips.**
 21. **Rules for inlined helpers** (2026-12-16): `inlined_rules.cpp`. See "Rules for inlined helpers".
 22. **No target left frozen after a pause** (2026-12-16, fork `7c20849`, `fa0e2eb`): no `SetInterrupt` race any more. See "Editor frozen after a pause and continue".
-23. **A hit doesn't repeat during a break-in** (2026-12-16, `wip/repeated-hits`, not installed): `util/break_in_repeats.h`. See "A hit repeats while a break-in is outstanding".
+23. **A hit doesn't repeat during a break-in** (2026-12-16, fork `178f87c`, `14dff39`): `util/break_in_repeats.h`. See "A hit repeats while a break-in is outstanding".
 
 ### Root cause 26 work (2026-12-14/15): a skipped hit drops a step in progress
 
@@ -982,26 +982,25 @@ stops count, and a timer ends the wait after 2 s. 20 of 20 detaches under events
 
 **Known limits of the chosen way:** an exception that unwinds past the frame, or a thread that ends, leaves the step unfinished: the target runs on, as today.
 
-### Where it stands, and the next action (2026-12-16, 12:05)
+### Where it stands, and the next action (2026-12-16, 13:15)
 
 | What | Where | State |
 |---|---|---|
-| Installed exe, home PC | `build/windows-x64-release/src/dap-dbgeng.exe`, fork `e0f9ca0`, SHA1 `5cfe2e9b` | **installed 12:01**: inlined helpers, breakpoint edit race fix, file and line on logpoint output, freeze fix |
-| Rollback | `build/kept/c3928ce.exe`, SHA1 `00597cfd` | keep; copy it over the installed one |
-| Fork | `unreal-fixes` = `e0f9ca0` | pushed; the planner clears it for the work PC |
-| Logpoints tab (`dap.lua`) | nvim config, main | live, falls back to the prefix with older adapters |
-| Freeze and smoke logs, test scripts | `~/src/dap-dbgeng/local-logs/2026-12-16-freeze` (only on this PC, ignored by git) | keep |
+| Installed exe, home PC | `build/windows-x64-release/src/dap-dbgeng.exe`, fork `14dff39`, SHA1 `3e30165f` | **installed 13:11**: the filter for repeated hits on top of `e0f9ca0` |
+| Rollback | `build/kept/e0f9ca0.exe`, SHA1 `5cfe2e9b` | keep; copy it over the installed one |
+| Fork | `unreal-fixes` = `14dff39` plus a line in the guide | pushed; the planner clears it for the work PC |
+| Attach from any file (`lua/config/unreal.lua`) | nvim config, main, `3cdde0b` | live |
+| Logs and test scripts | `~/src/dap-dbgeng/local-logs/2026-12-16-freeze` and `-repeats` (only on this PC, ignored by git) | keep |
 
-**Smoke tests of the install**, through the real config in a loaded test editor (`:UnrealAttach`, `{IsTicking()}` and `{this->SlateWindows.Num()}`, F6, a step, `:UnrealDetach`):
-1. 11:55, installed `e0f9ca0`: **failed, the script's fault.** It had an engine file open, so `:UnrealAttach` refused (see Open issues) and no adapter was started.
-   `c3928ce` went back at 11:59.
-2. 12:00, script corrected, same exe from `build/kept`: pass.
-3. 12:01, installed again, installed path: pass. 33 rows in the tab, none with the prefix; 10 pauses, 10 stops; step 1640 -> 1648; detach 1.3 s;
-   0 of 80 threads suspended afterwards.
+**Smoke test of the install**, 13:11, installed path, real config, loaded test editor, `:UnrealAttach` with `SlateApplication.cpp` from the engine open: pass. 33 rows in the tab;
+10 pauses, 10 stops; step 1640 -> 1648; a 30th hit with a pause on the way stopped after 30 passes; detach 1.4 s; 0 of 75 threads suspended afterwards.
 
-**Next action:** the planner decides on installing patch 23 (`wip/repeated-hits`), see "A hit repeats while a break-in is outstanding".
+The smoke test of `e0f9ca0` at 11:55 failed through its script: it had an engine file open, which `:UnrealAttach` refused then. `c3928ce` went back, the script was corrected,
+and the 12:00 and 12:01 runs passed.
 
-### A hit repeats while a break-in is outstanding (2026-12-16, filter built as patch 23, NOT INSTALLED)
+**Next action:** none open here; see "Resume here" in the process log.
+
+### A hit repeats while a break-in is outstanding (2026-12-16, filter installed as patch 23)
 
 **What happens:** the adapter breaks in (pause, clear, any breakpoint edit, also of another line). Windows makes a thread in the target for it. Until that thread has
 run to its int3, every `g` puts a thread that stands on a logpoint back on the same int3: same thread, address, registers and counter, about 1.2 ms apart. It ends
@@ -1015,7 +1014,7 @@ Evidence (`tools/unreal/clearhit`, test program, event trace of a test build; ru
 - **Hit counts count the repeats:** a breakpoint for the 60th hit stopped after 0 to 10 passes in mode `core`, 10 of 10 on both builds. Ordinary mode: 0 to 2 early.
   Conditions weren't tried; they are decided on the same hits.
 
-**What a filter would do** (same thread, address and registers as the hit before, break-in outstanding), computed from traces, not built:
+**What a filter would do** (same thread, address and registers as the hit before, break-in outstanding), computed from traces, before it was built:
 
 | Trace | Drop every one | Let one through, then drop |
 |---|---|---|
@@ -1030,7 +1029,9 @@ Staying silent only for the logpoints a clear removes loses nothing either, but 
 no repeats because hardly any hit fell into the break-in. A first "0 real lines lost" was worthless: the counter went through a register, so no two passes looked alike.
 
 **The filter (patch 23):** "let one through, then drop", per thread and breakpoint, before conditions, hit counts and calls. Ends when the break-in arrives or fails, or
-5 s after it was sent. The user's continue and steps start over. Results of the built exe, against the installed `e0f9ca0`:
+1 s after it was sent (5 s in the first build). The user's continue and steps start over and set the count of break-ins on their way to 0.
+
+**First build (`178f87c`, 5 s), against `e0f9ca0`:**
 
 | Check | Filter | `e0f9ca0` |
 |---|---|---|
@@ -1042,12 +1043,26 @@ no repeats because hardly any hit fell into the break-in. A first "0 real lines 
 | Ordinary, 600 actions: passes never printed | 0 | 0 |
 | Editor, `names_cost` | 3 of 3; dropped runs of 1 to 31 repeats | failed 1 of 2 |
 
-- **A count can still be early by about one per pause:** most likely the hit let through. Pauses cause it: without them all 80 counts were right.
+**Installed build (`14dff39`, 1 s).** Wrong = late, or early by more than one per pause (the planner's bar):
+
+| Check | Result |
+|---|---|
+| Mode `core`, 80 actions: most repeats in one | 2 |
+| 60th hit, 3 pauses, mode `core`: count; with a condition; condition alone | 0 wrong of 20 each; exact 19, 20, 20 |
+| The same, ordinary mode | 0 wrong of 40 each; exact 18, 17, 40; **at most 3 early** |
+| No pauses: ordinary; `core` | 40 of 40 and 20 of 20 exact |
+| Ordinary, 600 actions: passes never printed | 0 |
+| Break-in 1.5 s late (`late`) or lost (`never`) | dropping ended 988 to 997 ms after sending |
+| Break-in that fails (`failed_break_in.py`, adapter patched by `addfail.py`) | 29 pauses answered an error, 0 passes missing afterwards, the next pause works |
+
+Unit 143 pass. `names`, `changes`, step rules, the pause loop and `names_cost` ran on the first build only, not again on this one.
+
+- **A count can still be early by about one per pause:** most likely the hit let through. Pauses cause it: without them every count was right. Accepted by the planner: dropping the first one too loses real lines.
 - **Real lines lost when the break-in is late for another reason:** target mode `late` makes the break-in thread sleep 1.5 s while a tight loop with equal registers runs on. The
-  filter then dropped 8,000 to 10,000 real hits per action, until the break-in arrived or the 5 s were over; after that lines came again. Artificial, but nothing tells the two apart.
-- Mode `never` (the break-in thread ends without its int3): given up after 5 s in the log; the edit itself is never answered then, as before. A `DebugBreakProcess` that fails
-  takes itself off the count; read in the code, not tested.
-- Unit 143 pass, changes, names 2 of 2, step rules pass, except `walk` (known) and `landing`: logged twice 3 in 450, `e0f9ca0` 6 in 450, the filter not involved. 180 pauses, no freeze.
+  filter then dropped 8,000 to 10,000 real hits per action in the first build, about 1,500 to 1,950 with 1 s; after that lines came again. Artificial, but nothing tells the two apart.
+- Mode `never` (the break-in thread ends without its int3): given up in the log; an edit made then is never answered, as before. Repeats in a starved
+  break-in that takes longer than 1 s can print again after it.
+- First build: unit 143 pass, changes, names 2 of 2, step rules pass, except `walk` (known) and `landing`: logged twice 3 in 450, `e0f9ca0` 6 in 450, the filter not involved. 180 pauses, no freeze.
 
 **Also seen:** in mode `core` with a loop that never sleeps, the test hit its deadline on both tries: hits can hold a pause off for a long time.
 
@@ -1243,6 +1258,8 @@ user; the rest the planner decides and logs here.
 | 2026-12-16 | Freeze | **Installed and cleared** (`e0f9ca0`, SHA1 `5cfe2e9b`, home PC 12:01). First smoke failed because the script ran `:UnrealAttach` from an engine file; rolled back, script corrected, installed again, smoke passed on the installed path. Checked by the planner: hash, log, `unreal-fixes` pushed, nothing left running. `unreal-fixes` is cleared for the work PC |
 | 2026-12-16 | Repeats | Plan approved for a logpoint hit that repeats while its breakpoint is cleared: reproduce and measure only, 30 min; the fix needs a new go-ahead |
 | 2026-12-16 | Repeats | Confirmed: any outstanding break-in repeats a hit, and hit counts count the repeats, so they stop early. **Fix approved**: while a break-in is outstanding let one identical hit through, then drop (0 real lines lost in 413 break-ins in the worst-case loop; dropping every one lost 114). Before the hit counter and the condition. Planner's reason: a hit count that stops early is a wrong answer, an extra line isn't. 30 min, install needs a new go-ahead |
+| 2026-12-16 | Config | **User said yes:** `attach_to` in `lua/config/unreal.lua` drops its project check, so `:UnrealAttach` works with an engine file open. Given to the programmer, after the repeat filter |
+| 2026-12-16 | Repeats | Filter `178f87c` reviewed by the planner (code and numbers). **Accepted:** a hit count can be up to 1 early per pause or edit; dropping the first one too would lose real lines. **Give-up 1 s instead of 5 s:** a filter that runs on against a late break-in dropped 8,000-10,000 real hits in a forced case. Also: the count of outstanding break-ins goes to 0 at a stop, so a lost one can't hold hits back after it. **Install approved on condition** that the rebuilt version passes clearhit, hitcount, unit and the smoke; any failure comes to the planner |
 
 ### Resume here
 
@@ -1263,8 +1280,8 @@ user; the rest the planner decides and logs here.
 
 **Next, in order.**
 
-1. Build the approved filter for repeated hits on `wip/repeated-hits` (30 min cap), then the planner decides on the install.
-2. Waiting for the user: may `attach_to` in `lua/config/unreal.lua` drop its project check, so attaching works from an engine file? Not before they say yes.
+1. Rebuild the repeat filter with a 1 s give-up, rerun its tests, install if all pass (approved), smoke test, push to `unreal-fixes`.
+2. Drop the project check in `attach_to` (`lua/config/unreal.lua`), approved by the user 2026-12-16.
 3. Offer the user: setting a field behind a pointer (fields of `this`) from Locals.
 4. For the user: try `{DamageRequest.Target.GetKind()}` at `DS_DamageWorldSubsystem.cpp:157` in play.
 
@@ -1287,11 +1304,10 @@ user; the rest the planner decides and logs here.
 - **Six replay tests fail with System32's dbgeng, in upstream v0.3.0 with the same text** (2026-12-16): memory read/write, set expression, function,
   instruction and data breakpoint, C++ exception filter. Why isn't known. By hand (`tools/unreal/fields/fields.py`) set expression, memory write, function and
   data breakpoints and the exception filter do work; instruction breakpoints weren't tried.
-- **`:UnrealAttach` and F5 refuse from an engine file**: "No .uproject above this file" (found 2026-12-16). `find_project` looks above the current file, and
-  `attach_to` in `lua/config/unreal.lua` calls it only to see that an engine exists. Repro: open `SlateApplication.cpp` from the engine folder with an editor running, then
-  `:UnrealAttach`. Way round: switch to a project file first. Not changed: the user decides.
+- **Fixed 2026-12-16 (nvim `3cdde0b`): `:UnrealAttach` and F5 refused from an engine file** ("No .uproject above this file"). `attach_to` called `find_project` and never used
+  the result. Tested with F5 and the command from an engine file, the `.uproject` and an empty buffer: attach, second attach ("already attached"), no editor running.
 - **A hit repeats while the adapter breaks in: at a pause, clear or edit** (found 2026-12-16, `c3928ce` too). Seen in the editor as 7 to 16 equal lines in 25 to 45 ms.
-  Filter built, not installed: see "A hit repeats while a break-in is outstanding".
+  **Fixed by patch 23**, except: one extra line or count per pause or edit. See "A hit repeats while a break-in is outstanding".
 - **Hits can hold a pause off**: with the program on one core and a logpoint in a loop that never sleeps, the break-in thread hardly gets to run (both tries ended at the
   test's deadline). Not looked into.
 - **A data breakpoint stops at every write**, also when the value stays the same, and gives "breakpoint" as its reason.

@@ -100,9 +100,9 @@ compiler optimized out at that line (engine code is optimized; `TickType` reads 
 `FSlateApplication::Tick` but not a few lines down). If a "false" condition keeps stopping, check the variable in
 Locals at that stop.
 
-**Known gap:** stepping over (or out of) a call whose body hits a breakpoint with a false condition, a logpoint or an
-unmet hit count does not finish the step: the editor runs on to the next stop. Disable those breakpoints while you
-step through that code. A busy logpoint on another thread does the same. Pause gets you back.
+**Stepping** works with logpoints and false conditions in or around the code you step through. A real breakpoint, a crash or
+a `__debugbreak` on any thread during a step stops there, and the step is over. If the console says
+`step lost, press pause`, the adapter couldn't find its way back: press `F6`.
 
 **Hover and watch** take C++ expressions in the stopped frame: locals, `this->SlateWindows`, member chains,
 casts. Function calls (`Actor->GetName()`) are untested; read fields or expand the value instead. A global from a

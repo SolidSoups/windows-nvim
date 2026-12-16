@@ -612,6 +612,8 @@ the client never sees the stop.
    GetName()`) waits: it needs hidden-pointer return space, and its destructor would never run, so every hit leaks.
 5. **Later, separate:** an Unreal rewrite table for inlined helpers that reads fields instead of calling (`Num()` →
    `ArrayNum`, `IsZero()` → X/Y/Z == 0, `IsValid(p)` → null + flags check).
+17. **Steps survive hits that don't stop** (2026-12-16): `debugger_session_step.cpp`, `util/step_plan.h`. See "Steps lost to silent hits".
+18. **Detach ends within about 2 s** (2026-12-16): `drain_late_hits_before_detach` counts only int3s and stops, and a timer ends the wait.
 
 **Step 1 built and measured (2026-12-14, patch 11).** Unit/integration tests: 111 pass. Harness: scratchpad
 `lp/logtest.py` on `target_mt.exe` (four threads through one line every ~1 ms; it exits with `CORRUPT` if a thread
@@ -891,7 +893,7 @@ same build, `dump_where.py` reads the address from a dump.
 2 of about 190 steps on the released code without calls, 7 of 43 with a call in every logpoint. That looked as if calls made it worse; they don't (see "Steps lost to silent hits"). It is the known gap (a logpoint hit on another
 thread swallows the step, D2), it only happened with a logpoint set, and a pause gets the target back.
 
-### Steps lost to silent hits (D2 research, 2026-12-16, plan sent, no adapter code yet)
+### Steps lost to silent hits (D2, 2026-12-16, fixed, patch 17)
 
 Scripts: fork `tools/unreal/steps/`. A "silent hit" is a breakpoint hit that doesn't stop: a logpoint, a false condition, an unmet hit count.
 
@@ -952,6 +954,23 @@ none of about 1800 other hits did. Processor time doesn't tell them apart.
 - Run the stepping thread alone: hits inside the stepped call still lose the step (100 of 100), and a call that waits for another thread would hang.
 - Hold back other threads' logpoints: same gap, and a true condition on another thread would be missed.
 
+**In the adapter (patch 17).** How it works: fork `docs/unreal/development.md`, "How a step is picked up". Results with the final build:
+
+| Test | Result |
+|---|---|
+| `steps.py`, 32 cells × 100 (over/in/out, no breakpoint/logpoint/call/condition, other thread/inside, 1 thread at 16 ms and 4 at 2 ms, after a pause) | **0 lost, 0 misplaced** of 3200 |
+| `rules.py`, 100 each: recursion over/out, real breakpoint, `__debugbreak`, crash, pause, edit, step in at entry/first line, same address, 150 ms call, void call, four steps in a row, landing on a logpoint | all right |
+| Other threads naming themselves, throwing, starting threads, writing debug output, without any logpoint | before: **33 of 200 lost**; now 0 of 900 |
+| Editor: 13 scenarios | 12 pass; `slow_eval_edits` fails on the old build too (one evaluation of its slow expression holds the editor) |
+| Editor: 5 min session (`edtest.py session`) | 421 of 421 steps right, 43 pauses, 71 edits during a step, 16,000 log lines |
+
+What only the editor showed: a call that returns nothing returns to the *next* line already (the step went one statement too far); the engine
+reports the start breakpoint up to nine times in a row; after a step that ended at our breakpoint it ends the next one in the middle of the line (79
+in the session).
+
+**Detach (patch 18).** The drain waited for 200 ms without any debug event and never ended when the target sent one every 16 ms. Now only int3s and
+stops count, and a timer ends the wait after 2 s. 20 of 20 detaches under events every 16 ms, slowest 0.6 s, target alive 10 s later.
+
 **Known limits of the chosen way:** an exception that unwinds past the frame, or a thread that ends, leaves the step unfinished: the target runs on, as today.
 
 ## Function calls: process log
@@ -993,6 +1012,14 @@ user; the rest the planner decides and logs here.
 | 2026-12-15 | 3+4 | **User: pause cancelled, continue. Stress tests matter, at a pace a person can reach.** Planner's scale: edits 0.3-2 s apart for 5 min, plus clear-all bursts over 10 and 20 files (one `setBreakpoints` per file, from one keypress); after each, a logpoint must print within 2 s. Interrupt delay ships as its own commit if it passes; then v1's game-module test, guide, release |
 | 2026-12-16 | 3+4 | **v1 done and accepted by the planner** (fork `d100ff5`, notes `86a4618`, patch 16; installed on the home PC). Editor: `GetKind()` None and Crawler, the `!= None` comparison, the inlined message and `CountOccupied()` all correct; 148/148 unit tests; call-free expressions unchanged. Pace tests pass. Interrupt delay **not shipped**: it froze the target twice, once at a person's pace. Left for the user: the real line `DS_DamageWorldSubsystem.cpp:157` in play; the build on the second PC |
 | 2026-12-16 | D2 | **Decision (planner):** lost steps (D2) before step 5. With a call in a busy logpoint 7 of 43 steps were lost, against about 2 of 190 without, so calls worsen it. Research and plan assigned, 60 min cap. The user was told and can swap the order |
+| 2026-12-16 | D2 | Research: any skipped hit during a step loses it (14-100 of 100, depending on the case); calls don't make it worse, so the reason for moving D2 forward was wrong, but the gap is bigger than thought. **Approved by the planner:** keep the engine's step and rebuild it with a one-shot, thread-specific breakpoint after a skipped hit (probe: 0 of 1950 lost); include edits during a step; step out reports "step". Added: step in must stop in the entered function; never place the breakpoint on a guess; its address goes through the D1 classifier and drain |
+| 2026-12-16 | D2 | **Decision (planner):** logpoint lines printed twice while another thread is stepped: separate commit after D2. Identical registers alone isn't enough to drop a hit, because `/Od` loops can repeat them; the cause must be pinned down too, 30 min cap |
+| 2026-12-16 | D2 | Progress 01:16: 3,200 steps on the test program, 0 lost, 0 misplaced; the `events` test still shows 3 wrong stops and a failed detach. **Decision (planner):** work in progress is built in a separate folder and the accepted exe goes back to the installed path, so the user can debug meanwhile. 45 min left for D2; 5-step smoke run before any long run |
+| 2026-12-16 | — | **User:** keep working, use the time well; the planner is responsible for keeping the programmer on track. **Planner:** whole queue sent with limits so nobody waits between items: D2 + a hard cap on the detach drain (~02:20, install without asking if all bars are met), double print (30 min), step 5 plan (30 min, the only approval gate). Planner checks in about every 25 min |
+| 2026-12-16 | 5 | Planner's scope, from use counts in the DarkSwarm source: `Num()` 1193, `IsValid(Ptr)` ~1840, `.Get()` 1162, `TWeakObjectPtr` 684 declarations, `IsEmpty()` 516, `IsValidIndex()` 138. Rules only on exact engine types, field names from the PDB, memory reads only, each rule checked against compiled code |
+| 2026-12-16 | — | **User:** when everything is finished, document the work and shut the PC down. Microsoft Paint may be ended if it's still open (the user said so); nothing else should block. Planner's order: queue above → build step 5 → logpoint output marked by the adapter → docs and pushes → nothing running → `shutdown /s /t 120`, not forced. If something needs the user, document it and shut down anyway |
+| 2026-12-16 | — | Usage credits are off; the 5-hour limit (71% at 01:26, resets 02:40) may cut both sessions off. Programmer pushes checkpoints to `wip/d2`, tests clean up after themselves. Planner has wake-up timers at 02:43 and 07:50 and restarts the programmer then; whether a session resumes by itself after a limit is untested |
+| 2026-12-16 | — | **User:** push a notification every time the programmer moves to a next step. Programmer messages the planner at each step change; the planner checks it and sends the push |
 
 ### Resume here
 
@@ -1026,10 +1053,11 @@ user; the rest the planner decides and logs here.
   target dies with it. Not seen at a person's pace. See "The adapter crash under fast breakpoint edits".
 - **`{Member}` without `this->` costs about 1 s per hit in the editor.** Write `{this->Member}`.
 - **An interrupt sometimes gets lost in dbgeng** (2 of 880 in the final `latehit.py` run); cause unknown, recovered after 0.5 s by patch 14.
-- **Any hit that doesn't stop, during a step, loses the step** (logpoint, false condition, unmet hit count). D2, plan below in "Steps lost to silent hits".
+- **The engine misses hits when several threads run the same breakpoint line** (found 2026-12-16, old and new builds). Three threads on one line, no
+  stepping: of 100 continues 17 skipped at least one round and 15 reported the same round twice; on a line only one thread runs, 100 of 100 exact. So
+  counts and logs from worker-thread code can have gaps, and a step there can be missed.
 - **A logpoint line is printed twice now and then** when another thread is stopped or stepped at the same time (19 of 189 lines while stepping); a hit
   count counts it twice too, presumably. Same section.
-- **Step out reports "breakpoint" as its reason**, not "step": `gu` ends on an engine breakpoint that our callback takes for a user's. Cosmetic.
 - **A failing expression in a condition or watch is slow** (a misspelled name in a watch: 23 s); in logpoints it costs that once since patch 16. Before: and nearly stops the editor (`{$TID}` on `SleepNoStats`: 4 lines and 0-1 frames in 8 s; without it 2263 lines, 24 frames).
 - **A `__debugbreak` is sometimes reported twice** (1 in ~70, 2 ms apart); a second continue clears it. No work planned.
 - **Killing the adapter during a function call can kill the target** (patch 15). Survival isn't promised.

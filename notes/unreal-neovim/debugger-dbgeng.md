@@ -1260,6 +1260,7 @@ user; the rest the planner decides and logs here.
 | 2026-12-16 | Repeats | Confirmed: any outstanding break-in repeats a hit, and hit counts count the repeats, so they stop early. **Fix approved**: while a break-in is outstanding let one identical hit through, then drop (0 real lines lost in 413 break-ins in the worst-case loop; dropping every one lost 114). Before the hit counter and the condition. Planner's reason: a hit count that stops early is a wrong answer, an extra line isn't. 30 min, install needs a new go-ahead |
 | 2026-12-16 | Config | **User said yes:** `attach_to` in `lua/config/unreal.lua` drops its project check, so `:UnrealAttach` works with an engine file open. Given to the programmer, after the repeat filter |
 | 2026-12-16 | Repeats | Filter `178f87c` reviewed by the planner (code and numbers). **Accepted:** a hit count can be up to 1 early per pause or edit; dropping the first one too would lose real lines. **Give-up 1 s instead of 5 s:** a filter that runs on against a late break-in dropped 8,000-10,000 real hits in a forced case. Also: the count of outstanding break-ins goes to 0 at a stop, so a lost one can't hold hits back after it. **Install approved on condition** that the rebuilt version passes clearhit, hitcount, unit and the smoke; any failure comes to the planner |
+| 2026-12-16 | Repeats, attach | **Installed and cleared** (`14dff39`, SHA1 `3e30165f`, home PC 13:11; attach fix `3cdde0b`). Planner reran on the installed exe what the programmer hadn't: names 9 of 9, changes, pause loop 40 rounds without a freeze, 17 step rules all ok, `landing` logged twice once in 12 (older issue). `detach_output` 12 rounds overran a 240 s limit; 8 rounds take 188 s on this build and on `e0f9ca0` (slowest detach 2.30 and 2.26 s), so the limit was too short. Not rerun on the final build: replay and `names_cost`. Resetting the break-in count at continue and step instead of at the stop: accepted |
 
 ### Resume here
 
@@ -1272,18 +1273,17 @@ user; the rest the planner decides and logs here.
 - Docs are written before any pause, without the user asking.
 - Tests stay at a scale the user could reach in a working day (user, 2026-12-15: tens of thousands of breakpoint edits is unrealistic). A fault seen only far beyond that is noted as an open issue, not chased.
 
-**State (2026-12-16, 12:15).**
+**State (2026-12-16, 13:45).**
 
-- Installed on the home PC: `e0f9ca0`. Rollback: `build/kept/c3928ce.exe`.
-- Work PC: `unreal-fixes` is cleared for use (`e0f9ca0`). The user hasn't said yet that it's built there. Its Defender may flag the adapter too.
+- Installed on the home PC: `14dff39`. Rollback: `build/kept/e0f9ca0.exe`.
+- Work PC: `unreal-fixes` is cleared for use (`6306c98`; one line of docs since). The user hasn't said yet that it's built there. Its Defender may flag the adapter too.
 - Sessions never change Defender settings; a new detection goes to the user.
+- No work is in progress.
 
 **Next, in order.**
 
-1. Rebuild the repeat filter with a 1 s give-up, rerun its tests, install if all pass (approved), smoke test, push to `unreal-fixes`.
-2. Drop the project check in `attach_to` (`lua/config/unreal.lua`), approved by the user 2026-12-16.
-3. Offer the user: setting a field behind a pointer (fields of `this`) from Locals.
-4. For the user: try `{DamageRequest.Target.GetKind()}` at `DS_DamageWorldSubsystem.cpp:157` in play.
+1. Offer the user: setting a field behind a pointer (fields of `this`) from Locals. Not before they say yes.
+2. For the user: try `{DamageRequest.Target.GetKind()}` at `DS_DamageWorldSubsystem.cpp:157` in play.
 
 **User decisions that still hold.** Function calls come before everything else. A call is given 5 s, then left running, no force rewind. Inlining stays on in their builds: no `bUseInlining=false`, no `inline_depth` pragma.
 

@@ -984,17 +984,17 @@ stops count, and a timer ends the wait after 2 s. 20 of 20 detaches under events
 
 | What | Where | State |
 |---|---|---|
-| Installed exe | `build/windows-x64-release/src/dap-dbgeng.exe` (c3928ce) | **gone**, removed by Defender; only `msdia140.dll` is left |
+| Installed exe | `build/windows-x64-release/src/dap-dbgeng.exe` (c3928ce) | back since 2026-12-16 09:29: the user restored it from quarantine |
 | Step 5, rules for inlined helpers | fork, `unreal-fixes`, 1854e7d and e851d50 | **pushed, not cleared for use** |
 | Breakpoint edit race fix, then the marking (file and line on logpoint output) | `mine/wip/race-and-marking`, 2 commits on top of `unreal-fixes` | tested, not cleared for use |
 | Logpoints tab (`dap.lua`) | nvim config, main | live, falls back to the prefix with older adapters |
 | Freeze logs, thread dump, test scripts | `~/src/dap-dbgeng/local-logs/2026-12-16-freeze` (only on this PC, ignored by git) | keep |
 
-**Next action:** 1. The user decides about the Defender block. Don't build or run the adapter before that. 2. Then find the freeze: log the suspend counts
-after each resume (`tools/unreal/silence.py` reads them), repeat pause, set a breakpoint, continue with a logpoint that calls a function, on this build and on
-c3928ce. 3. No install before the cause is known and every check passes, in an editor that has finished loading (two checks failed 20 s after its start).
+**Next action:** build the fix plan of "Editor frozen after a pause and continue" below and test it with `hammer.py` and `freeze.py`, then the full bars in an editor that has finished loading. No install before that.
 
-### Windows Defender blocks the installed adapter (2026-12-16, OPEN, needs the user)
+### Windows Defender blocks the installed adapter (2026-12-16, settled by the user)
+
+**09:29: the user went through the planner's steps (exclude `~/src/dap-dbgeng/build` in Windows Security, restore the file).** The exe is back, SHA1 `00597CFD…`. Build adapters only inside `build/`; one built elsewhere isn't covered. The second PC may need the same. Below is what happened.
 
 Defender reports the c3928ce build as `Behavior:Win32/DefenseEvasion.A!ml`. 04:02: it removed `build/c3928ce-src/.../dap-dbgeng.exe` and
 `build/kept/c3928ce.exe`. 04:09: it blocked `build/windows-x64-release/src/dap-dbgeng.exe`, the one Neovim starts. **Debugging from Neovim doesn't work until this is settled.**
@@ -1003,7 +1003,46 @@ The exe is our own build of our own source. The name ends in `!ml`, a guess by a
 process, which may be what it reacts to (not proven). The user decides whether to allow it, in Windows Security > Protection history. No exclusion was
 added and nothing was rebuilt or swapped in to get around it.
 
-### Editor frozen after a pause and continue (2026-12-16, OPEN, blocks the install)
+### Editor frozen after a pause and continue (2026-12-16, cause found, fix not built, blocks the install)
+
+**Cause: a data race inside dbgeng, set off by how we pause.** dbgeng keeps "every thread is suspended" as bit 2 (value 0x2) of its global `g_EngStatus`.
+Its own thread changes that variable in 64 places, none locked. `SetInterrupt(DEBUG_INTERRUPT_ACTIVE)`, the call documented as safe from any thread, ends
+with an unlocked `bts [g_EngStatus], 7` and takes no lock. When a logpoint is hit between its read and its write, the write puts the old value back and the
+"suspended" bit is lost. `ResumeExecution` returns at once when the bit is clear, so nobody is ever resumed. The pause itself still stops normally (its
+break-in is a new thread): counts go 1 -> 2, continue takes them back to 1, and the detach leaves them there. A single step in progress stays pending too.
+So any build that pauses with `SetInterrupt` has it: `c3928ce` (installed) and everything since. Function calls aren't needed. More hits per second
+means more chances.
+
+Evidence (System32 dbgeng 10.0.26200, matching pdb already in `C:\ProgramData\Dbg\sym`; `dumpbin /disasm` with the pdb next to a copy gives names):
+- `tools/unreal/freeze/clear_bit.py` clears only that bit in our own adapter at a stop, then continues: no lines, all threads at 1, a pause still stops,
+  continue freezes again, still 1 after the detach. 2 of 2, and normal without it. Same picture as the sample freeze and the editor.
+- Natural freezes with the engine's state read live (`engine_state.py`): `EngStatus=0x5` (running, bit 2 clear), the engine's own count and the real one
+  both 1. 3 of 3 natural ones with a captured state.
+- `hammer.py` (test-only variant of the adapter, `addhammer.py` patches it in) breaks in every 5 ms. Through `SetInterrupt`, ~38,600 break-ins: 3 such
+  freezes and 1 adapter crash. Through Windows' `DebugBreakProcess`, which never touches the variable, ~63,000: none of either.
+- At a tester's pace: 1 freeze in ~4,400 pauses on c3928ce, then none in ~40,000 on both builds. Rare, but the editor had it on the first evening.
+
+**Probably the same race, not proven:** `WaitForEvent` failing with `0x8000ffff` right after an interrupt (4 times; the adapter's wait loop then ends and tells
+nobody), and the crashes at `dbgeng+0x6f37e` (`PrepareForExecution`) and `+0x1ec8df` (`MachineInfo::CheckGetPC`).
+
+**Not explained:** with `DebugBreakProcess`, 3 of 70 runs were silent from their first second, the hammer hitting during the attach. The state read in one:
+`0x2023`, bit 2 set, so not this fault; the detach freed it. The other two weren't read. Check again without break-ins during the attach.
+
+**Dead ends:** 8 runs with a "hammer" that wasn't in the exe (the build had timed out) and 7 "silent" runs that were ordinary stops during startup: void.
+A suspend count in the dump of the adapter isn't possible with the small dump type; read the engine live instead.
+
+**Fix plan (not built):**
+1. `interrupt()` and the resend in the watchdog call `DebugBreakProcess` on a process handle opened at the attach. `SetInterrupt` stays for kernel and
+   remote targets only. The adapter already tells our break-in from others by itself (`util/stray_break.h`).
+2. The two `SetInterrupt(DEBUG_INTERRUPT_EXIT)` calls from other threads write the same variable. Detach drain: use a break-in as well. Memory guard:
+   only runs while stopped, at 4 GB; keep, and note the risk.
+3. A failed `WaitForEvent` must end the session with a message, not silently.
+4. Safety net after the detach: see whether **every** thread that existed at the attach has a suspend count of 1 or more for 200 ms. A program can't do that
+   to itself and go on running, so that is ours: take one off each thread, no more, and clear a pending single-step flag first (the editor died of one,
+   `0x80000004`). A thread the target had suspended itself keeps its own count.
+
+**How it was first seen:**
+
 
 **Seen once**, in a 2 min editor session on the build with the race fix and the marking (`build/kept/final.exe`), at a person's pace: pause, set a
 breakpoint, continue. The adapter answered "continued", then nothing came for 30 s. After the detach the editor was frozen.
@@ -1118,6 +1157,8 @@ user; the rest the planner decides and logs here.
 | 2026-12-16 | 6 | Logpoint marking plan **approved by the planner:** `source` and `line` on the logpoint's output event; `dap.lua` uses them and falls back to the `$LP$ ` prefix for an older adapter; the prefix is still written for now. The REPL must look the same as before |
 | 2026-12-16 | 5 | The failure never repeated (7 full runs on step 5, 3 cold or under the same conditions; 3 on `c3928ce`); lines were missing, not wrong. Open issue. **Found on the way:** after a breakpoint edit the target was resumed before the new logpoint message was recorded, so a hit in between stopped the target; `c3928ce` has it too. **Planner:** fix approved for every kind of edit, as its own commit. Step 5, the fix and the marking are installed once, when all bars are green. Installed until then: `c3928ce` |
 | 2026-12-16 | 5+6 | **Stopped for the night, nothing installed.** Final build: the editor froze once in the 2 min session at a person's pace (every thread one suspend count too many). Windows Defender then blocked our own adapter (`Behavior:Win32/DefenseEvasion.A!ml`), including the installed exe. **Planner:** no exclusion and no workaround; that's the user's decision. The freeze is researched before any install |
+| 2026-12-16 | — | **User** handled Defender (folder exclusion and restore) and the installed adapter is back. Planner sends the programmer to the freeze |
+| 2026-12-16 | freeze | The installed `c3928ce` has the freeze too: 1 in ~4,400 pauses on the test program with a plain logpoint (pause, edit, continue), so the call engine isn't the cause. 0 in ~6,500 on the newer build. Planner told the user: save before debugging with logpoints. Research goes on |
 
 ### Resume here
 
@@ -1132,7 +1173,7 @@ user; the rest the planner decides and logs here.
 
 **State (2026-12-16, end of the night).**
 
-- **Debugging from Neovim doesn't work on the home PC:** Defender removed the installed adapter (`c3928ce`) at 04:09, so there is no exe. The user decides what to do. Sessions don't add exclusions, restore quarantined files or rename/rebuild to get around it.
+- Installed on the home PC: `c3928ce`, restored by the user 2026-12-16 09:29 after Defender had removed it. Sessions never change Defender settings themselves; a new detection goes to the user.
 - Passed and installed before that: calls by name (`d100ff5`), steps (`14489e0`), detach deadline (`76a17a6`), double print (`d2e7930`), struct fields (`c3928ce`).
 - On `unreal-fixes` but **not cleared for use:** helpers for inlined functions (step 5, `1854e7d`, `e851d50`). Last cleared commit: `c3928ce`.
 - On `mine/wip/race-and-marking`, tested, not installed: the breakpoint-edit race fix and logpoint marking. `dap.lua` already reads the marking and falls back to the `$LP$ ` prefix.
@@ -1140,11 +1181,10 @@ user; the rest the planner decides and logs here.
 
 **Next, in order.**
 
-1. The user's decision on Defender.
-2. Find where the extra suspend comes from: log suspend counts after each resume, on the final build and on `c3928ce`. No install before that.
-3. Rerun the two failed editor checks, starting only after the editor has finished loading. Then install step 5, the race fix and the marking once.
-4. Offer the user: setting a field behind a pointer (fields of `this`) from Locals.
-5. For the user: try `DS_DamageWorldSubsystem.cpp:157` in play; build on the second PC.
+1. Find where the extra suspend comes from: log suspend counts after each resume, on the final build and on `c3928ce`. No install before that.
+2. Rerun the two failed editor checks, starting only after the editor has finished loading. Then install step 5, the race fix and the marking once.
+3. Offer the user: setting a field behind a pointer (fields of `this`) from Locals.
+4. For the user: try `DS_DamageWorldSubsystem.cpp:157` in play; build on the second PC.
 
 **User decisions that still hold.** Function calls come before everything else. A call is given 5 s, then left running, no force rewind. Inlining stays on in their builds: no `bUseInlining=false`, no `inline_depth` pragma.
 

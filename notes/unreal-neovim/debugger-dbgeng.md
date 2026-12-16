@@ -257,6 +257,7 @@ breakpoint in it, or a name looked up in it. LLDB opened all 1,000+ PDBs on atta
     `setVariable` on a field ran the register command, `r id=43`; a field named like a register would have overwritten the register. The test build now puts the
     programs in place. **Lesson: a skipped test is not a passed one; read why it skips.**
 21. **Rules for inlined helpers** (2026-12-16): `inlined_rules.cpp`. See "Rules for inlined helpers".
+22. **No target left frozen after a pause** (2026-12-16, not installed yet): no `SetInterrupt` race any more. See "Editor frozen after a pause and continue".
 
 ### Root cause 26 work (2026-12-14/15): a skipped hit drops a step in progress
 
@@ -980,17 +981,18 @@ stops count, and a timer ends the wait after 2 s. 20 of 20 detaches under events
 
 **Known limits of the chosen way:** an exception that unwinds past the frame, or a thread that ends, leaves the step unfinished: the target runs on, as today.
 
-### Where it stands, and the next action (2026-12-16, 04:15)
+### Where it stands, and the next action (2026-12-16, 11:45)
 
 | What | Where | State |
 |---|---|---|
 | Installed exe | `build/windows-x64-release/src/dap-dbgeng.exe` (c3928ce) | back since 2026-12-16 09:29: the user restored it from quarantine |
 | Step 5, rules for inlined helpers | fork, `unreal-fixes`, 1854e7d and e851d50 | **pushed, not cleared for use** |
-| Breakpoint edit race fix, then the marking (file and line on logpoint output) | `mine/wip/race-and-marking`, 2 commits on top of `unreal-fixes` | tested, not cleared for use |
+| Breakpoint edit race fix, the marking (file and line on logpoint output), the freeze fix | `mine/wip/race-and-marking`, on top of `unreal-fixes` | tested, waits for the planner's install go-ahead |
 | Logpoints tab (`dap.lua`) | nvim config, main | live, falls back to the prefix with older adapters |
 | Freeze logs, thread dump, test scripts | `~/src/dap-dbgeng/local-logs/2026-12-16-freeze` (only on this PC, ignored by git) | keep |
 
-**Next action:** build the fix plan of "Editor frozen after a pause and continue" below and test it with `hammer.py` and `freeze.py`, then the full bars in an editor that has finished loading. No install before that.
+**Next action:** the planner decides on the install. Results in "Editor frozen after a pause and continue" below.
+
 
 ### Windows Defender blocks the installed adapter (2026-12-16, settled by the user)
 
@@ -1003,7 +1005,7 @@ The exe is our own build of our own source. The name ends in `!ml`, a guess by a
 process, which may be what it reacts to (not proven). The user decides whether to allow it, in Windows Security > Protection history. No exclusion was
 added and nothing was rebuilt or swapped in to get around it.
 
-### Editor frozen after a pause and continue (2026-12-16, cause found, fix not built, blocks the install)
+### Editor frozen after a pause and continue (2026-12-16, fixed in the code, patch 22, NOT INSTALLED)
 
 **Cause: a data race inside dbgeng, set off by how we pause.** dbgeng keeps "every thread is suspended" as bit 2 (value 0x2) of its global `g_EngStatus`.
 Its own thread changes that variable in 64 places, none locked. `SetInterrupt(DEBUG_INTERRUPT_ACTIVE)`, the call documented as safe from any thread, ends
@@ -1026,20 +1028,40 @@ Evidence (System32 dbgeng 10.0.26200, matching pdb already in `C:\ProgramData\Db
 nobody), and the crashes at `dbgeng+0x6f37e` (`PrepareForExecution`) and `+0x1ec8df` (`MachineInfo::CheckGetPC`).
 
 **Not explained:** with `DebugBreakProcess`, 3 of 70 runs were silent from their first second, the hammer hitting during the attach. The state read in one:
-`0x2023`, bit 2 set, so not this fault; the detach freed it. The other two weren't read. Check again without break-ins during the attach.
+`0x2023`, bit 2 set, so not this fault; the detach freed it. The other two weren't read. On the fix, through the pause path (nothing can break in during the attach): 0 silent in 376 runs, 368 of them short.
 
 **Dead ends:** 8 runs with a "hammer" that wasn't in the exe (the build had timed out) and 7 "silent" runs that were ordinary stops during startup: void.
 A suspend count in the dump of the adapter isn't possible with the small dump type; read the engine live instead.
 
-**Fix plan (not built):**
-1. `interrupt()` and the resend in the watchdog call `DebugBreakProcess` on a process handle opened at the attach. `SetInterrupt` stays for kernel and
-   remote targets only. The adapter already tells our break-in from others by itself (`util/stray_break.h`).
-2. The two `SetInterrupt(DEBUG_INTERRUPT_EXIT)` calls from other threads write the same variable. Detach drain: use a break-in as well. Memory guard:
-   only runs while stopped, at 4 GB; keep, and note the risk.
-3. A failed `WaitForEvent` must end the session with a message, not silently.
-4. Safety net after the detach: see whether **every** thread that existed at the attach has a suspend count of 1 or more for 200 ms. A program can't do that
-   to itself and go on running, so that is ours: take one off each thread, no more, and clear a pending single-step flag first (the editor died of one,
-   `0x80000004`). A thread the target had suspended itself keeps its own count.
+**The fix (patch 22, `debugger_session_break_in.cpp`; why and how to reproduce: the fork's `docs/unreal/development.md`, "No engine calls from another thread"):**
+1. Pause, breakpoint edits, the 500 ms resend and the end of the detach drain call `DebugBreakProcess` on a handle held since the attach. It counts as one
+   outstanding break-in, goes through the same check as before, and the drain waits for it. If it fails, the pause answers with an error.
+2. `SetInterrupt` from another thread is left in two places: the memory guard, only while stopped and under a lock that keeps the engine from starting to
+   wait, and once after 3 s without a break-in and 1 s without any event (a target stuck in the loader). Kernel and remote targets still use it.
+   `throw_if_disposed` logs an error when an engine call comes from a wrong thread: 0 in all runs below.
+3. A failed `WaitForEvent` is told in the console and the target let go, through Windows when the engine has no target any more (its own detach crashed there).
+4. Safety net after the detach, once, on the handle from the attach, only with no debugger present: if every first thread stays suspended for 200 ms, clear its
+   pending step and resume it once. Logged as a warning.
+- A pause or edit during the attach can't reach the engine: requests are handled one by one, and the attach returns only after the first stop.
+
+**Results on the fix:**
+
+| Check | Result |
+|---|---|
+| Break-ins every 5 ms through the adapter's own pause path, 8 x 280 s | 66,438, 0 freezes, 0 crashes |
+| The same, 368 short runs of 9 s (attach, hammer, detach) | ~148,000, 0 freezes, 0 silent. 10 of the first 208 logged a failed wait at the detach (harmless, the wait began on a detached session); fixed, then 0 of 160 |
+| The same through `SetInterrupt`, 8 x 150 s, same conditions | 33,400: 1 freeze, 1 adapter crash, 1 failed wait |
+| Pauses at a person's pace, test program, 6 set-ups | 660, 0 freezes |
+| Bit cleared by hand; with a step pending; wait made to fail | the target runs on after the detach each time, no `0x80000004` |
+| Editor, two 5 min sessions | 136 pauses, 130 edits during steps, every step right |
+| Editor, the two checks that failed at night (`engine.py`, `names`) | pass: that editor was still starting |
+| Editor, 20 other scenarios | 18 pass; `slow_eval_edits` fails on `c3928ce` too; `names_cost`, see the next point |
+| Unit 153 of 153 (with the live ones), replay: the 6 known failures, names 3 of 3, changes, fields, inlined, step rules, tab | pass, except `walk` |
+
+- `names_cost` failed once on the fix and once on the build without it, passed on `c3928ce`. Its script measures the wrong lines when **a hit repeats
+  during a clear**, see Open issues.
+- `walk` (other threads run the stepped code) has wrong stops on `c3928ce` just as often: 6 of 71 on the fix, 7 of 70 there. It fits the open issue about hits missed on
+  shared lines, not traced.
 
 **How it was first seen:**
 
@@ -1159,6 +1181,7 @@ user; the rest the planner decides and logs here.
 | 2026-12-16 | 5+6 | **Stopped for the night, nothing installed.** Final build: the editor froze once in the 2 min session at a person's pace (every thread one suspend count too many). Windows Defender then blocked our own adapter (`Behavior:Win32/DefenseEvasion.A!ml`), including the installed exe. **Planner:** no exclusion and no workaround; that's the user's decision. The freeze is researched before any install |
 | 2026-12-16 | — | **User** handled Defender (folder exclusion and restore) and the installed adapter is back. Planner sends the programmer to the freeze |
 | 2026-12-16 | freeze | The installed `c3928ce` has the freeze too: 1 in ~4,400 pauses on the test program with a plain logpoint (pause, edit, continue), so the call engine isn't the cause. 0 in ~6,500 on the newer build. Planner told the user: save before debugging with logpoints. Research goes on |
+| 2026-12-16 | freeze | **Cause found:** `SetInterrupt` from our pause thread writes dbgeng's global status unlocked; colliding with a logpoint hit it loses the "threads suspended" bit, so continue resumes nothing. Reproduced by clearing the bit (2 of 2) and read live in 3 natural freezes; `DebugBreakProcess` instead: 0 in ~63,000 (SetInterrupt: 3 in ~38,600). Test program only. **Fix approved by the planner:** `DebugBreakProcess` for pause, resend and drain; failed waits reported; safety net after detach; no other cross-thread engine calls. 90 min, planner gives the install go-ahead |
 
 ### Resume here
 
@@ -1205,6 +1228,8 @@ user; the rest the planner decides and logs here.
 - **Six replay tests fail with System32's dbgeng, in upstream v0.3.0 with the same text** (2026-12-16): memory read/write, set expression, function,
   instruction and data breakpoint, C++ exception filter. Why isn't known. By hand (`tools/unreal/fields/fields.py`) set expression, memory write, function and
   data breakpoints and the exception filter do work; instruction breakpoints weren't tried.
+- **A logpoint hit repeats while its breakpoint is being cleared** (found 2026-12-16, `c3928ce` too): clear at the moment of a hit, and that line is printed 7 to 16
+  times in 25 to 45 ms, until the clear is done. Seen in `names_cost` traces in the editor (`local-logs/2026-12-16-freeze/fix-bars`). Cause not looked into.
 - **A data breakpoint stops at every write**, also when the value stays the same, and gives "breakpoint" as its reason.
 - **A failing expression in a condition or watch is slow** (a misspelled name in a watch: 23 s); in logpoints it costs that once since patch 16. Before: and nearly stops the editor (`{$TID}` on `SleepNoStats`: 4 lines and 0-1 frames in 8 s; without it 2263 lines, 24 frames).
 - **A `__debugbreak` is sometimes reported twice** (1 in ~70, 2 ms apart); a second continue clears it. No work planned.

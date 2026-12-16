@@ -80,7 +80,7 @@ For a member of the current object write `{this->Member}`, not `{Member}`: the s
 **A call runs the real code in the editor, at every hit, with everything it does**: a function that spawns, logs, locks
 or changes a value does so each time the line is reached. Call only functions that just look something up.
 
-**Unreal's small helpers work although they are inlined** (2026-12-16). The adapter reads the fields the engine's code would read; nothing runs:
+**Unreal's small helpers work although they are inlined** (2026-12-16, **not in the installed adapter yet**: there they still print "is inlined here"). The adapter reads the fields the engine's code would read; nothing runs:
 
 | On | Works |
 |---|---|

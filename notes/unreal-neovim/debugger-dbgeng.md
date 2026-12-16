@@ -866,7 +866,7 @@ loaded, and lets two of the project's automation tests hit them:
 
 ### The adapter crash under fast breakpoint edits (2026-12-15, open, beyond normal use)
 
-**Seen.** The adapter exits with `0xC0000005` after 1000 or more breakpoint edits a few ms apart, and the target dies with it. **Not caused by
+**Seen.** The adapter exits with `0xC0000005` under breakpoint edits a few ms apart, and the target dies with it. First seen after 1000 or more edits; `names.py values` (206 edits, 30-45 per second) hit it too, 1 in 61 and 1 in 39 runs. **Not caused by
 v1:** the released code crashed in 3 of 8 runs of 1500 edits, the v1 build in 3 of 8, then 1 of 6 and 2 of 14. Never seen in normal use.
 
 **Where.** A null read in `dbgeng.dll+0x6f37e`, inside `WaitForEvent`, called from the normal wait loop. The two stacks that were captured are
@@ -980,7 +980,28 @@ stops count, and a timer ends the wait after 2 s. 20 of 20 detaches under events
 
 **Known limits of the chosen way:** an exception that unwinds past the frame, or a thread that ends, leaves the step unfinished: the target runs on, as today.
 
-### Rules for inlined helpers (step 5, 2026-12-16, patch 21)
+### Editor frozen after a pause and continue (2026-12-16, OPEN, blocks the install)
+
+**Seen once**, in a 2 min editor session on the build with the race fix and the marking (`build/kept/final.exe`), at a person's pace: pause, set a
+breakpoint, continue. The adapter answered "continued", then nothing came for 30 s. After the detach the editor was frozen.
+
+**Measured on the frozen editor:** all 83 threads had suspend count 1. One `ResumeThread` each and it ran again (547 ms of CPU in 2 s). So the
+extra suspend count is the freeze. The adapter's log shows nothing unusual: the last interrupt gave its break-in as always.
+
+**Not new:** the same state as in "Tried and dropped: waiting 5 ms before `SetInterrupt`" below, but here without that delay. So that delay may not be what caused it there.
+Not known: the cause, and whether c3928ce (installed) does it too. It had a logpoint with a call set (`{IsTicking()}`).
+
+**It may be the unexplained `names.py` failure** (24 silent logpoints, no stop): a frozen target looks like that. Not proven, that log is gone.
+
+`tools/unreal/silence.py` prints the suspend counts; `names.py` calls it when a logpoint is silent.
+
+### A hit right after a breakpoint edit stopped the target (2026-12-16, fixed in the code, not installed)
+
+After an edit the adapter resumed the target first and recorded the new message or condition after, from another thread. A hit in between counted as a
+plain breakpoint and stopped; every later logpoint was then silent. Old bug, c3928ce has it. Now recorded before the resume; if setting fails, the file's
+breakpoints are cleared and the target runs on. `changes.py`: with the gap widened to 40 ms, 10 of 11 kinds of change fail on the old order, all pass on the new one.
+
+### Rules for inlined helpers (step 5, 2026-12-16, patch 21, NOT INSTALLED: rolled back to c3928ce)
 
 UE 5.8 source and the DarkSwarm editor's PDBs, read in a live editor:
 
@@ -1065,6 +1086,9 @@ user; the rest the planner decides and logs here.
 | 2026-12-16 | — | The skipped replay tests had never run on this PC (sample programs in another build folder). Now: 13 pass, 4 skip, 8 fail always, also on `d100ff5`. **Decision (planner):** 20 min to compare with upstream's base commit; a regression from the fork is fixed before step 5 is built, otherwise it's noted as an environment limit |
 | 2026-12-16 | — | Replay tests found **two regressions from `9628a1a` (2026-12-12)**: setting a struct field from Locals ran the register command instead (a field named like a register would have overwritten it), and stack locals had no address. Fixed on `fix/set-struct-field` (`51f7122`); install approved after an editor check. Six other replay tests fail the same on upstream v0.3.0 with System32's dbgeng, cause unknown; function and data breakpoints and the exception filter get a 10-min hand check. Next: step 5 plan |
 | 2026-12-16 | 5 | Regression fixes installed (`c3928ce`). Function and data breakpoints and the C++ exception filter work by hand. **Step 5 plan approved by the planner:** rules only where the interpreter says "inlined": TArray, FString, TSet, TMap, `IsValid(Ptr)`, TWeakObjectPtr, `TObjectPtr::Get()`. `IsValid` reads Garbage and Unreachable from the object's entry in GUObjectArray (the planner's RF_MirroredGarbage was wrong; checked in UE 5.8 `Object.h:1861`). Bars: 0 wrong values, 0 lost steps. Setting a field behind a pointer from Locals: not tonight, to be offered to the user |
+| 2026-12-16 | 5 | Built, pushed and installed, but the first full `names.py` run on that build failed (24 FAIL lines in `values`, log lost) and the programmer installed after a passing rerun. Later 60 of 61 `values` runs passed (1 known dbgeng crash). Editor: 142 of 142 object and weak pointer answers match the engine. **Decision (planner):** installed exe goes back to `c3928ce` until the failure is explained or 10 full runs (3 cold) stay clean, 30 min cap. A failed run isn't cancelled by a passing rerun |
+| 2026-12-16 | 6 | Logpoint marking plan **approved by the planner:** `source` and `line` on the logpoint's output event; `dap.lua` uses them and falls back to the `$LP$ ` prefix for an older adapter; the prefix is still written for now. The REPL must look the same as before |
+| 2026-12-16 | 5 | The failure never repeated (7 full runs on step 5, 3 cold or under the same conditions; 3 on `c3928ce`); lines were missing, not wrong. Open issue. **Found on the way:** after a breakpoint edit the target was resumed before the new logpoint message was recorded, so a hit in between stopped the target; `c3928ce` has it too. **Planner:** fix approved for every kind of edit, as its own commit. Step 5, the fix and the marking are installed once, when all bars are green. Installed until then: `c3928ce` |
 
 ### Resume here
 

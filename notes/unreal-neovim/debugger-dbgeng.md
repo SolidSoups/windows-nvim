@@ -257,7 +257,7 @@ breakpoint in it, or a name looked up in it. LLDB opened all 1,000+ PDBs on atta
     `setVariable` on a field ran the register command, `r id=43`; a field named like a register would have overwritten the register. The test build now puts the
     programs in place. **Lesson: a skipped test is not a passed one; read why it skips.**
 21. **Rules for inlined helpers** (2026-12-16): `inlined_rules.cpp`. See "Rules for inlined helpers".
-22. **No target left frozen after a pause** (2026-12-16, not installed yet): no `SetInterrupt` race any more. See "Editor frozen after a pause and continue".
+22. **No target left frozen after a pause** (2026-12-16, fork `7c20849`, `fa0e2eb`): no `SetInterrupt` race any more. See "Editor frozen after a pause and continue".
 
 ### Root cause 26 work (2026-12-14/15): a skipped hit drops a step in progress
 
@@ -981,18 +981,24 @@ stops count, and a timer ends the wait after 2 s. 20 of 20 detaches under events
 
 **Known limits of the chosen way:** an exception that unwinds past the frame, or a thread that ends, leaves the step unfinished: the target runs on, as today.
 
-### Where it stands, and the next action (2026-12-16, 11:45)
+### Where it stands, and the next action (2026-12-16, 12:05)
 
 | What | Where | State |
 |---|---|---|
-| Installed exe | `build/windows-x64-release/src/dap-dbgeng.exe` (c3928ce) | back since 2026-12-16 09:29: the user restored it from quarantine |
-| Step 5, rules for inlined helpers | fork, `unreal-fixes`, 1854e7d and e851d50 | **pushed, not cleared for use** |
-| Breakpoint edit race fix, the marking (file and line on logpoint output), the freeze fix | `mine/wip/race-and-marking`, on top of `unreal-fixes` | tested, waits for the planner's install go-ahead |
+| Installed exe, home PC | `build/windows-x64-release/src/dap-dbgeng.exe`, fork `e0f9ca0`, SHA1 `5cfe2e9b` | **installed 12:01**: inlined helpers, breakpoint edit race fix, file and line on logpoint output, freeze fix |
+| Rollback | `build/kept/c3928ce.exe`, SHA1 `00597cfd` | keep; copy it over the installed one |
+| Fork | `unreal-fixes` = `e0f9ca0` | pushed; the planner clears it for the work PC |
 | Logpoints tab (`dap.lua`) | nvim config, main | live, falls back to the prefix with older adapters |
-| Freeze logs, thread dump, test scripts | `~/src/dap-dbgeng/local-logs/2026-12-16-freeze` (only on this PC, ignored by git) | keep |
+| Freeze and smoke logs, test scripts | `~/src/dap-dbgeng/local-logs/2026-12-16-freeze` (only on this PC, ignored by git) | keep |
 
-**Next action:** the planner decides on the install. Results in "Editor frozen after a pause and continue" below.
+**Smoke tests of the install**, through the real config in a loaded test editor (`:UnrealAttach`, `{IsTicking()}` and `{this->SlateWindows.Num()}`, F6, a step, `:UnrealDetach`):
+1. 11:55, installed `e0f9ca0`: **failed, the script's fault.** It had an engine file open, so `:UnrealAttach` refused (see Open issues) and no adapter was started.
+   `c3928ce` went back at 11:59.
+2. 12:00, script corrected, same exe from `build/kept`: pass.
+3. 12:01, installed again, installed path: pass. 33 rows in the tab, none with the prefix; 10 pauses, 10 stops; step 1640 -> 1648; detach 1.3 s;
+   0 of 80 threads suspended afterwards.
 
+**Next action:** a short plan for "A logpoint hit repeats while its breakpoint is being cleared" (Open issues), to the planner before any work.
 
 ### Windows Defender blocks the installed adapter (2026-12-16, settled by the user)
 
@@ -1005,14 +1011,14 @@ The exe is our own build of our own source. The name ends in `!ml`, a guess by a
 process, which may be what it reacts to (not proven). The user decides whether to allow it, in Windows Security > Protection history. No exclusion was
 added and nothing was rebuilt or swapped in to get around it.
 
-### Editor frozen after a pause and continue (2026-12-16, fixed in the code, patch 22, NOT INSTALLED)
+### Editor frozen after a pause and continue (2026-12-16, fixed, patch 22)
 
 **Cause: a data race inside dbgeng, set off by how we pause.** dbgeng keeps "every thread is suspended" as bit 2 (value 0x2) of its global `g_EngStatus`.
 Its own thread changes that variable in 64 places, none locked. `SetInterrupt(DEBUG_INTERRUPT_ACTIVE)`, the call documented as safe from any thread, ends
 with an unlocked `bts [g_EngStatus], 7` and takes no lock. When a logpoint is hit between its read and its write, the write puts the old value back and the
 "suspended" bit is lost. `ResumeExecution` returns at once when the bit is clear, so nobody is ever resumed. The pause itself still stops normally (its
 break-in is a new thread): counts go 1 -> 2, continue takes them back to 1, and the detach leaves them there. A single step in progress stays pending too.
-So any build that pauses with `SetInterrupt` has it: `c3928ce` (installed) and everything since. Function calls aren't needed. More hits per second
+So any build that pauses with `SetInterrupt` has it: `c3928ce` and everything up to the fix. Function calls aren't needed. More hits per second
 means more chances.
 
 Evidence (System32 dbgeng 10.0.26200, matching pdb already in `C:\ProgramData\Dbg\sym`; `dumpbin /disasm` with the pdb next to a copy gives names):
@@ -1078,19 +1084,19 @@ single step, on the game thread at `SleepNoStats` `0x7ffbf297ea13`. The logpoint
 happens when a pause meets that step. Not proven. Crash folder, editor log: in `local-logs`. The report was not sent.
 
 **Not new:** the same state as in "Tried and dropped: waiting 5 ms before `SetInterrupt`" below, but here without that delay. So that delay may not be what caused it there.
-Not known: the cause, and whether c3928ce (installed) does it too. It had a logpoint with a call set (`{IsTicking()}`).
+Not known then: the cause, and whether c3928ce does it too (both answered above). It had a logpoint with a call set (`{IsTicking()}`).
 
 **It may be the unexplained `names.py` failure** (24 silent logpoints, no stop): a frozen target looks like that. Not proven, that log is gone.
 
 `tools/unreal/silence.py` prints the suspend counts; `names.py` calls it when a logpoint is silent.
 
-### A hit right after a breakpoint edit stopped the target (2026-12-16, fixed in the code, not installed)
+### A hit right after a breakpoint edit stopped the target (2026-12-16, fixed)
 
 After an edit the adapter resumed the target first and recorded the new message or condition after, from another thread. A hit in between counted as a
 plain breakpoint and stopped; every later logpoint was then silent. Old bug, c3928ce has it. Now recorded before the resume; if setting fails, the file's
 breakpoints are cleared and the target runs on. `changes.py`: with the gap widened to 40 ms, 10 of 11 kinds of change fail on the old order, all pass on the new one.
 
-### Rules for inlined helpers (step 5, 2026-12-16, patch 21, NOT INSTALLED: rolled back to c3928ce)
+### Rules for inlined helpers (step 5, 2026-12-16, patch 21)
 
 UE 5.8 source and the DarkSwarm editor's PDBs, read in a live editor:
 
@@ -1182,6 +1188,7 @@ user; the rest the planner decides and logs here.
 | 2026-12-16 | — | **User** handled Defender (folder exclusion and restore) and the installed adapter is back. Planner sends the programmer to the freeze |
 | 2026-12-16 | freeze | The installed `c3928ce` has the freeze too: 1 in ~4,400 pauses on the test program with a plain logpoint (pause, edit, continue), so the call engine isn't the cause. 0 in ~6,500 on the newer build. Planner told the user: save before debugging with logpoints. Research goes on |
 | 2026-12-16 | freeze | **Cause found:** `SetInterrupt` from our pause thread writes dbgeng's global status unlocked; colliding with a logpoint hit it loses the "threads suspended" bit, so continue resumes nothing. Reproduced by clearing the bit (2 of 2) and read live in 3 natural freezes; `DebugBreakProcess` instead: 0 in ~63,000 (SetInterrupt: 3 in ~38,600). Test program only. **Fix approved by the planner:** `DebugBreakProcess` for pause, resend and drain; failed waits reported; safety net after detach; no other cross-thread engine calls. 90 min, planner gives the install go-ahead |
+| 2026-12-16 | Freeze | **Fix accepted, install approved** (`e0f9ca0`: freeze fix, step 5, breakpoint-edit race, marking). Checked by the planner: logs and code. ~214,600 break-ins on the test program, 0 freezes; the old way in the same conditions froze, crashed and lost the target once each in 33,400. Editor: 136 pauses in two sessions, clean. Silent starts 0 of 376 without break-ins during the attach; the older 3 of ~70 stay unexplained. **Accepted exception:** one `SetInterrupt` after 3 s without a break-in and 1 s without events, for a target stuck in the loader: with no events the engine isn't writing the flag. Failures accepted because `c3928ce` shows the same: `slow_eval_edits`, `walk`, `names_cost` (hit repeated during a clear). |
 
 ### Resume here
 
@@ -1194,20 +1201,19 @@ user; the rest the planner decides and logs here.
 - Docs are written before any pause, without the user asking.
 - Tests stay at a scale the user could reach in a working day (user, 2026-12-15: tens of thousands of breakpoint edits is unrealistic). A fault seen only far beyond that is noted as an open issue, not chased.
 
-**State (2026-12-16, end of the night).**
+**State (2026-12-16, 11:55).**
 
-- Installed on the home PC: `c3928ce`, restored by the user 2026-12-16 09:29 after Defender had removed it. Sessions never change Defender settings themselves; a new detection goes to the user.
-- Passed and installed before that: calls by name (`d100ff5`), steps (`14489e0`), detach deadline (`76a17a6`), double print (`d2e7930`), struct fields (`c3928ce`).
-- On `unreal-fixes` but **not cleared for use:** helpers for inlined functions (step 5, `1854e7d`, `e851d50`). Last cleared commit: `c3928ce`.
-- On `mine/wip/race-and-marking`, tested, not installed: the breakpoint-edit race fix and logpoint marking. `dap.lua` already reads the marking and falls back to the `$LP$ ` prefix.
-- **Open: the editor freeze.** Every thread keeps one extra suspend count after a continue. Seen at a person's pace. Unknown whether `c3928ce` has it too.
+- Install of `e0f9ca0` approved, being done by the programmer. Until the row after it says "installed", the home PC runs `c3928ce` (kept as `build/kept/c3928ce.exe` for a rollback).
+- Work PC: stays on `c3928ce` until the planner clears `unreal-fixes`.
+- Sessions never change Defender settings; a new detection goes to the user.
 
 **Next, in order.**
 
-1. Find where the extra suspend comes from: log suspend counts after each resume, on the final build and on `c3928ce`. No install before that.
-2. Rerun the two failed editor checks, starting only after the editor has finished loading. Then install step 5, the race fix and the marking once.
-3. Offer the user: setting a field behind a pointer (fields of `this`) from Locals.
-4. For the user: try `DS_DamageWorldSubsystem.cpp:157` in play; build on the second PC.
+1. Install, check the hash, smoke test through Neovim itself, push to `unreal-fixes`, correct the guide and these notes.
+2. The planner verifies and clears `unreal-fixes` for the work PC.
+3. Find out why a hit repeats while its breakpoint is being cleared (open issue, 30 min cap, plan first).
+4. Offer the user: setting a field behind a pointer (fields of `this`) from Locals.
+5. For the user: try `{DamageRequest.Target.GetKind()}` at `DS_DamageWorldSubsystem.cpp:157` in play.
 
 **User decisions that still hold.** Function calls come before everything else. A call is given 5 s, then left running, no force rewind. Inlining stays on in their builds: no `bUseInlining=false`, no `inline_depth` pragma.
 
@@ -1228,6 +1234,9 @@ user; the rest the planner decides and logs here.
 - **Six replay tests fail with System32's dbgeng, in upstream v0.3.0 with the same text** (2026-12-16): memory read/write, set expression, function,
   instruction and data breakpoint, C++ exception filter. Why isn't known. By hand (`tools/unreal/fields/fields.py`) set expression, memory write, function and
   data breakpoints and the exception filter do work; instruction breakpoints weren't tried.
+- **`:UnrealAttach` and F5 refuse from an engine file**: "No .uproject above this file" (found 2026-12-16). `find_project` looks above the current file, and
+  `attach_to` in `lua/config/unreal.lua` calls it only to see that an engine exists. Repro: open `SlateApplication.cpp` from the engine folder with an editor running, then
+  `:UnrealAttach`. Way round: switch to a project file first. Not changed: the user decides.
 - **A logpoint hit repeats while its breakpoint is being cleared** (found 2026-12-16, `c3928ce` too): clear at the moment of a hit, and that line is printed 7 to 16
   times in 25 to 45 ms, until the clear is done. Seen in `names_cost` traces in the editor (`local-logs/2026-12-16-freeze/fix-bars`). Cause not looked into.
 - **A data breakpoint stops at every write**, also when the value stays the same, and gives "breakpoint" as its reason.

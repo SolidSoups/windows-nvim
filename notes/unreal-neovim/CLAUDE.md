@@ -13,6 +13,7 @@ changes with the config.
 | `README.md` | Source code access: the `NeovimSourceCodeAccess` Unreal plugin, the `\\.\pipe\nvim-unreal` pipe, `UnrealOpen`, window focusing, per-project install |
 | `debugger-dbgeng.md` | Anything about debugging Unreal from Neovim: the patched dap-dbgeng adapter in `~/src/dap-dbgeng`, its patches, measurements, open issues, rescue steps, how to test |
 | `debugging-guide.md` | User-facing guide: debug keys, panels, how to use breakpoints/hit counts/logpoints, workflow habits. Update it when keys or behavior change |
+| `clangd.md` | clangd using too much memory, being slow, or showing shifted colours and wrong errors |
 | `debugger-lldb.md` | Why lldb-dap was dropped (12–27 GB on attach). Only needed if someone suggests LLDB again |
 | `~/src/dap-dbgeng/docs/unreal/` | Portable docs in the fork (`github.com/SolidSoups/dap-dbgeng`, branch `unreal-fixes`; local remote `mine`, `origin` is upstream svnscha): setup on a new machine, usage, troubleshooting, changes, development. Keep them in step with these notes when behavior changes. A fresh clone + `build.cmd` was verified 2026-12-13 (66 s with a warm vcpkg cache) |
 | `~/src/dap-dbgeng/tools/unreal/` | Test scripts that drive the adapter like nvim-dap against a live editor, plus rescue and minidump scripts. Usage in the fork's `docs/unreal/development.md` |

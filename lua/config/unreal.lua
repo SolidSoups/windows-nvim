@@ -69,6 +69,7 @@ local function restart_clangd()
 		return
 	end
 	clangd_restarting = true
+	vim.notify("Restarting clangd: compile database changed or refresh requested")
 	local old_clients = vim.lsp.get_clients({ name = "clangd" })
 	vim.lsp.enable("clangd", false)
 
@@ -227,6 +228,30 @@ local function db_signature(database_path)
 	return table.concat(parts, "\n")
 end
 
+-- Unreal force-includes its shared precompiled header. clangd can't share it and recompiles it per open file
+local function strip_shared_pch(database_path)
+	local ok, entries = pcall(vim.json.decode, read_file(database_path) or "")
+	if not ok or type(entries) ~= "table" then
+		return
+	end
+	local seen = {}
+	for _, entry in ipairs(entries) do
+		for _, arg in ipairs(entry.arguments or {}) do
+			local rsp = arg:match("^@(.+%.rsp)$")
+			local content = rsp and not seen[rsp] and read_file(rsp)
+			if content then
+				seen[rsp] = true
+				local stripped = content:gsub('/FI "[^"\r\n]*SharedPCH%.[^"\r\n]*"[^\r\n]*\r?\n?', "")
+				local file = stripped ~= content and io.open(rsp, "wb")
+				if file then
+					file:write(stripped)
+					file:close()
+				end
+			end
+		end
+	end
+end
+
 -- force_restart restarts clangd even when the database is unchanged, so it rereads regenerated headers
 local function regenerate_clang_db(force_restart)
 	local uproject = find_uproject()
@@ -267,6 +292,8 @@ local function regenerate_clang_db(force_restart)
 			end
 
 			local generated = root .. "/.vscode/compileCommands_" .. name .. ".json"
+			-- before the signature, or stripped flags get compared with unstripped ones and clangd restarts for nothing
+			strip_shared_pch(generated)
 			local database = read_file(generated)
 			local signature = db_signature(generated)
 			if not database or not signature then
